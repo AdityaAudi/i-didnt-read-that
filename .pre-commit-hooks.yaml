@@ -1,0 +1,8 @@
+- id: idrt-check
+  name: i-didnt-read-that commit check
+  description: Card for the staged diff; asks for one sentence on big or risky commits.
+  entry: idrt check
+  language: python
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit]

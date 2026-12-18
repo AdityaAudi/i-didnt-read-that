@@ -1,0 +1,50 @@
+"""Settings. Looked up in <repo>/.idrt.json, then ~/.config/i-didnt-read-that/config.json.
+
+{
+  "routine": "allow",          // allow | passthrough | ask    (edits inside the repo git can undo, local git ops)
+  "tests": "routine",          // safe | routine | risky       (running the test suite executes project code)
+  "big_diff_lines": 300,       // commit check: above this, ask for an explanation
+  "big_diff_files": 15,
+  "require_explanation": true, // commit check: block until you write one sentence (interactive terminals only)
+  "quiz": true                 // commit check: offer one prediction question
+}
+"""
+from __future__ import annotations
+
+import json
+import os
+
+from .rules import RISKY, ROUTINE, SAFE
+
+DEFAULTS = {
+    "routine": "allow",
+    "tests": "routine",
+    "big_diff_lines": 300,
+    "big_diff_files": 15,
+    "require_explanation": True,
+    "quiz": True,
+}
+
+_TIERS = {"safe": SAFE, "routine": ROUTINE, "risky": RISKY}
+
+
+def load(root: str | None = None) -> dict:
+    cfg = dict(DEFAULTS)
+    paths = [os.path.expanduser("~/.config/i-didnt-read-that/config.json")]
+    if root:
+        paths.append(os.path.join(root, ".idrt.json"))
+    for p in paths:  # later files win
+        try:
+            with open(p, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                cfg.update({k: v for k, v in data.items() if k in DEFAULTS})
+        except (OSError, ValueError):
+            continue
+    if cfg["routine"] not in ("allow", "passthrough", "ask"):
+        cfg["routine"] = "allow"
+    return cfg
+
+
+def tests_tier(cfg: dict) -> int:
+    return _TIERS.get(str(cfg.get("tests", "routine")), ROUTINE)

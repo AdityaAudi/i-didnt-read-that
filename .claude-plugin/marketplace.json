@@ -1,0 +1,14 @@
+{
+  "name": "i-didnt-read-that",
+  "owner": {
+    "name": "Aditya Ganti"
+  },
+  "plugins": [
+    {
+      "name": "i-didnt-read-that",
+      "source": "./",
+      "description": "Fewer prompts, readable prompts, and a record of the code you never actually read."
+    }
+  ],
+  "description": "Stop rubber-stamping your AI coding agent: fewer prompts, readable prompts, and a record of the code you never read."
+}

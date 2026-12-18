@@ -1,0 +1,21 @@
+{
+  "name": "i-didnt-read-that",
+  "version": "0.1.2",
+  "description": "Stop rubber-stamping your AI agent. Auto-allows the boring stuff, asks about the dangerous stuff with a card you'll actually read, and tracks the code you approved but never understood.",
+  "author": {
+    "name": "Aditya Ganti"
+  },
+  "license": "MIT",
+  "keywords": [
+    "approval-fatigue",
+    "permissions",
+    "safety",
+    "code-review",
+    "comprehension",
+    "hooks"
+  ],
+  "icon": "./.claude-plugin/icon.png",
+  "network": {
+    "hosts": []
+  }
+}

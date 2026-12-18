@@ -1,0 +1,160 @@
+"""idrt: i-didnt-read-that command line.
+
+  idrt stats [--all]          what the hook did: how many calls were auto-allowed vs asked
+  idrt debt                   files your agent changed that you never reviewed ("comprehension debt")
+  idrt review FILE...         mark files as reviewed (after you actually read them)
+  idrt check                  commit check for the staged diff (what the git hook runs)
+  idrt install-git-hook       add the commit check to this repo's .git/hooks/pre-commit
+"""
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+import sys
+from collections import Counter
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from idrt import check, ledger  # noqa: E402
+
+PROMPTING_TOOLS = {"Bash", "Edit", "Write", "MultiEdit", "NotebookEdit"}
+
+
+def _root() -> str:
+    out = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else os.path.realpath(os.getcwd())
+
+
+def cmd_stats(argv) -> int:
+    calls = [c for c in ledger.calls(_root()) if c.get("decision") != "done"]
+    if not calls:
+        print("No agent activity recorded for this repo yet.")
+        return 0
+    if "--all" not in argv:
+        last = calls[-1].get("session")
+        calls = [c for c in calls if c.get("session") == last]
+        scope = "last session"
+    else:
+        scope = "all sessions"
+    d = Counter(c["decision"] for c in calls)
+    would_prompt = sum(1 for c in calls if c["tool"] in PROMPTING_TOOLS and c["decision"] == "allow")
+    print(f"i-didnt-read-that · {scope}")
+    print(f"  tool calls seen:            {len(calls)}")
+    print(f"  auto-allowed (safe/routine): {d.get('allow', 0)}")
+    print(f"    of which Bash/edits:       {would_prompt}  ← these usually prompt unless you allow-listed them")
+    print(f"  asked you, with a card:      {d.get('ask', 0)}")
+    print(f"  paused, agent had to explain: {d.get('deny', 0)}  (risky reads/edits)")
+    print(f"  left to the normal prompt:   {d.get('passthrough', 0)}  (unrecognised)")
+    risky = [c for c in calls if c["decision"] in ("ask", "deny")][-5:]
+    if risky:
+        print("  recent risky asks:")
+        for c in risky:
+            print(f"    · {c['summary'][:90]}")
+    return 0
+
+
+def debt_rows(root: str):
+    edits = {}
+    for c in ledger.calls(root):
+        if c.get("decision") == "done":  # recorded after the edit actually happened
+            for f in c.get("files") or []:
+                e = edits.setdefault(f, {"n": 0, "last": 0})
+                e["n"] += 1
+                e["last"] = max(e["last"], c["ts"])
+    reviewed = {}
+    for r in ledger.reviews(root):
+        for f in r["files"]:
+            reviewed[f] = max(reviewed.get(f, 0), r["ts"])
+    rows = []
+    for f, e in edits.items():
+        if reviewed.get(f, 0) >= e["last"]:
+            continue
+        path = os.path.join(root, f)
+        if os.path.exists(path):
+            status = ""
+        elif subprocess.run(["git", "-C", root, "cat-file", "-e", f"HEAD:{f}"], capture_output=True).returncode == 0:
+            status = " (deleted)"
+        else:
+            continue  # never created, or already cleaned up
+        num = subprocess.run(["git", "-C", root, "diff", "--numstat", "HEAD", "--", f], capture_output=True, text=True)
+        lines = 0
+        for ln in num.stdout.splitlines():
+            a, b, *_ = ln.split("\t")
+            lines += (int(a) if a.isdigit() else 0) + (int(b) if b.isdigit() else 0)
+        rows.append((f + status, e["n"], lines))
+    rows.sort(key=lambda r: (-r[1], -r[2]))
+    return rows
+
+
+def cmd_debt(argv) -> int:
+    root = _root()
+    rows = debt_rows(root)
+    if not rows:
+        print("🟢 No comprehension debt: every file your agent changed has been reviewed.")
+        return 0
+    print(f"🧾 Comprehension debt: {len(rows)} file(s) your agent changed that you haven't reviewed\n")
+    print(f"   {'file':<50} {'agent edits':>11} {'uncommitted lines':>18}")
+    for f, n, lines in rows[:25]:
+        print(f"   {f:<50} {n:>11} {lines:>18}")
+    print("\n   Pay it down: read the file, then `idrt review <file>`, or explain it at commit time.")
+    return 0
+
+
+def cmd_review(argv) -> int:
+    files = [a for a in argv if not a.startswith("-")]
+    if not files:
+        print("usage: idrt review FILE...")
+        return 2
+    root = _root()
+    rel = [os.path.relpath(os.path.realpath(f), root) for f in files]
+    ledger.record_review(root, rel, how="manual")
+    print(f"✓ marked {len(rel)} file(s) as reviewed")
+    return 0
+
+
+HOOK_SNIPPET = """
+# >>> i-didnt-read-that >>>
+{python} -m idrt.cli check || exit $?
+# <<< i-didnt-read-that <<<
+"""
+
+
+def cmd_install_git_hook(argv) -> int:
+    root = _root()
+    git_dir = subprocess.run(["git", "-C", root, "rev-parse", "--git-path", "hooks"], capture_output=True, text=True)
+    if git_dir.returncode != 0:
+        print("Not a git repo.")
+        return 1
+    hooks = os.path.join(root, git_dir.stdout.strip())
+    os.makedirs(hooks, exist_ok=True)
+    path = os.path.join(hooks, "pre-commit")
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    python = f'PYTHONPATH="{pkg_parent}${{PYTHONPATH:+:$PYTHONPATH}}" "{sys.executable}"'
+    existing = open(path, encoding="utf-8").read() if os.path.exists(path) else "#!/bin/sh\n"
+    if "i-didnt-read-that" in existing:
+        print("Already installed in", path)
+        return 0
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(existing.rstrip("\n") + "\n" + HOOK_SNIPPET.format(python=python))
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    print("✓ commit check added to", path)
+    return 0
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    table = {"stats": cmd_stats, "debt": cmd_debt, "review": cmd_review,
+             "check": lambda a: check.run(), "install-git-hook": cmd_install_git_hook}
+    if cmd not in table:
+        print(f"unknown command: {cmd}\n{__doc__}")
+        return 2
+    return table[cmd](rest)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

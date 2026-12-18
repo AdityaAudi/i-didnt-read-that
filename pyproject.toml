@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "i-didnt-read-that"
+version = "0.1.2"
+description = "Stop rubber-stamping your AI coding agent: fewer prompts, readable prompts, and a record of code you never read."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "Aditya Ganti" }]
+keywords = ["ai", "coding-agent", "claude-code", "copilot", "approval-fatigue", "code-review", "git-hooks"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.scripts]
+idrt = "idrt.cli:main"
+
+[tool.setuptools]
+packages = ["idrt"]
