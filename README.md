@@ -1,5 +1,7 @@
 <h1 align="center">i-didnt-read-that</h1>
 
+<p align="center"><a href="https://github.com/AdityaAudi/i-didnt-read-that/actions/workflows/ci.yml"><img src="https://github.com/AdityaAudi/i-didnt-read-that/actions/workflows/ci.yml/badge.svg" alt="CI"></a></p>
+
 <p align="center"><b>You clicked "yes" 47 times. You read 3.</b><br>
 Stop rubber-stamping your AI coding agent.</p>
 
@@ -61,7 +63,7 @@ Or with [pre-commit](https://pre-commit.com):
 
 ```yaml
 - repo: https://github.com/AdityaAudi/i-didnt-read-that
-  rev: v0.1.0
+  rev: v0.1.3
   hooks:
     - id: idrt-check
 ```
@@ -72,7 +74,7 @@ Or with [pre-commit](https://pre-commit.com):
 |---|---|---|
 | 🟢 **Safe** | `ls`, `cat`, `git status/diff/log`, `kubectl get`, `aws … list/describe`, reading normal files | auto-allowed |
 | 🟢 **Routine** | edits to git-tracked files in the repo, new files, `git add/commit`, tests, builds, linters, `npm ci` | auto-allowed (set `"routine": "passthrough"` to keep prompting) |
-| 🟡 **Unknown** | anything not recognised: `make deploy`, `./run.sh`, `$(…)`, MCP tools | your agent's **normal** prompt, unchanged |
+| 🟡 **Unknown** | running project scripts (`python app.py`, `bash x.sh`), `make deploy`, `./run.sh`, `$(…)`, MCP tools, anything not recognised | your agent's **normal** prompt, unchanged |
 | 🔴 **Risky** | `rm`, network (`curl`, `ssh`), `curl \| sh`, installing named packages, `npx`, `git push`, `reset --hard`, `clean`, `terraform apply`, `kubectl delete`, `sudo`, inline `python -c`, reading or writing `.env`/keys, editing deps, CI, Docker, migrations, `CLAUDE.md`/`AGENTS.md`, untracked files, anything outside the repo | **asks you, with a card** |
 
 Claude Code's **Read** and **Edit** dialogs don't display a hook's explanation (only the Bash dialog does), so for those the card goes to chat instead:
@@ -127,7 +129,7 @@ In Claude Code: `/i-didnt-read-that:quiz` (one prediction question about the lat
 }
 ```
 
-`routine`: `allow` | `passthrough` | `ask`. `tests`: `safe` | `routine` | `risky` (tests run your project's code).
+`routine`: `allow` | `passthrough` | `ask`. `tests`: `safe` | `routine` | `passthrough` | `risky` (tests run your project's code, including code the agent wrote).
 
 ## Why not just trust the model?
 
@@ -136,10 +138,13 @@ Good models often catch the obvious traps themselves. In testing, Claude refused
 ## Honest limits
 
 - **It's a heuristic, not a sandbox.** It parses commands with rules and can be fooled by sufficiently creative shell. For real isolation, run your agent in a container or sandbox too.
-- Auto-allowing routine edits is a trade: fewer prompts now, with the review moved to commit time. If you'd rather keep prompting, set `"routine": "passthrough"`.
-- Your own Claude Code deny rules still take precedence over this hook's auto-allow.
+- **Running project code.** Running a script (`python app.py`, `bash build.sh`) is left to your agent's normal prompt, because the agent may have just written that file. Tests are auto-allowed by default for convenience, but they also run code the agent may have written. Set `"tests": "passthrough"` if you want a prompt for those too.
+- **Auto-allow skips your own Claude Code "ask" rules.** Your deny rules still take precedence. If you rely on ask rules, set `"routine": "passthrough"`.
+- Auto-allowing routine edits is a trade: fewer prompts now, with the review moved to commit time.
+- **Outside a git repo,** edits have no backup to undo with, so each risky edit is paused the first time.
 - Approval-time cards are **Claude Code only** for now. Other agents get the commit check.
-- The local ledger records commands and file paths (in `~/.local/state/i-didnt-read-that/`). Delete it anytime.
+- **Windows is untested.** The hook calls `python3`, and the commit check can't ask questions there (it only prints the card). macOS and Linux are tested on Python 3.9–3.13.
+- The local log (`~/.local/state/i-didnt-read-that/`) keeps commands and file paths, with tokens, passwords, keys and URL credentials **redacted**, capped at the last 5,000 entries per repo. Delete it anytime.
 
 ## Measure it yourself
 

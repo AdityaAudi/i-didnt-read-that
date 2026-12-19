@@ -31,7 +31,7 @@ def _recently_explained(root, session, files) -> bool:
         return False
     want = {os.path.relpath(os.path.realpath(f), root) for f in files}
     now = time.time()
-    for c in reversed(ledger.calls(root)):
+    for c in reversed(ledger.calls(root, tail_bytes=256 * 1024)):
         if now - c.get("ts", 0) > RETRY_WINDOW:
             break
         if c.get("session") == session and c.get("decision") == "deny" and want & set(c.get("files") or []):
@@ -62,9 +62,9 @@ def main() -> int:
                 ctx = Context.from_cwd(cwd)
                 ledger.record_call(ctx.root, data.get("session_id", ""), tool, "-", "done", path, [path])
             return 0
-        root_ctx = Context.from_cwd(cwd)
-        cfg = config.load(root_ctx.root)
-        ctx = Context.from_cwd(cwd, tests_tier=config.tests_tier(cfg))
+        ctx = Context.from_cwd(cwd)
+        cfg = config.load(ctx.root)
+        ctx.tests_tier = config.tests_tier(cfg)
         verdict = classify_tool(tool, tin, ctx)
         decision = decide(verdict.tier, cfg)
     except Exception:  # never break the agent; fall back to the normal prompt

@@ -2,7 +2,8 @@
 
 {
   "routine": "allow",          // allow | passthrough | ask    (edits inside the repo git can undo, local git ops)
-  "tests": "routine",          // safe | routine | risky       (running the test suite executes project code)
+  "tests": "routine",          // safe | routine | passthrough | risky  (tests run project code, including code
+                               //   the agent just wrote; "passthrough" leaves them to the agent's normal prompt)
   "big_diff_lines": 300,       // commit check: above this, ask for an explanation
   "big_diff_files": 15,
   "require_explanation": true, // commit check: block until you write one sentence (interactive terminals only)
@@ -14,7 +15,7 @@ from __future__ import annotations
 import json
 import os
 
-from .rules import RISKY, ROUTINE, SAFE
+from .rules import RISKY, ROUTINE, SAFE, UNKNOWN
 
 DEFAULTS = {
     "routine": "allow",
@@ -25,7 +26,7 @@ DEFAULTS = {
     "quiz": True,
 }
 
-_TIERS = {"safe": SAFE, "routine": ROUTINE, "risky": RISKY}
+_TIERS = {"safe": SAFE, "routine": ROUTINE, "passthrough": UNKNOWN, "risky": RISKY}
 
 
 def load(root: str | None = None) -> dict:

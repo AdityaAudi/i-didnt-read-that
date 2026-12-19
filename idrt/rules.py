@@ -615,7 +615,9 @@ def _classify_interpreter(name, args, ctx, piped_into, text) -> list:
         return [_risky(f"Pipes text straight into `{name}` to run it", touches="your machine",
                        worst="if that text came from the internet, you're running a stranger's code")]
     if script and ctx.inside(script) and os.path.exists(ctx.abspath(script)):
-        return [Finding(ROUTINE, f"Runs project script `{ctx.rel(script)}`", touches="whatever that script does",
+        # Not auto-allowed: the agent may have just written this file, and "write a new file" + "run it" would
+        # otherwise be two harmless-looking steps that run anything without a prompt.
+        return [Finding(UNKNOWN, f"Runs project script `{ctx.rel(script)}`", touches="whatever that script does",
                         undo="depends on the script")]
     if not args:
         return [Finding(UNKNOWN, f"Starts an interactive `{name}`")]
