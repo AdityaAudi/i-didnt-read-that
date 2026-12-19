@@ -54,6 +54,7 @@ class Context:
     root: str                   # repo root (or cwd when not in git)
     in_git: bool
     tests_tier: int = ROUTINE
+    base: str = ""              # directory relative paths resolve against (follows `cd` inside the repo)
     _tracked_cache: dict = field(default_factory=dict)
 
     @classmethod
@@ -71,7 +72,7 @@ class Context:
     def abspath(self, p: str) -> str:
         p = os.path.expanduser(p)
         if not os.path.isabs(p):
-            p = os.path.join(self.root, p)
+            p = os.path.join(self.base or self.root, p)
         return os.path.realpath(p)
 
     def inside(self, p: str) -> bool:
@@ -207,8 +208,6 @@ _DANGER_CMDS = {
     "chown": "changes file owners",
     "crontab": "changes scheduled jobs on your machine",
     "eval": "runs a string as code",
-    "source": "runs a script inside your shell",
-    ".": "runs a script inside your shell",
 }
 _SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh"}
 _INTERPRETERS = {"python", "python3", "node", "deno", "bun", "perl", "ruby", "php"}
@@ -230,6 +229,24 @@ def _risky(what, touches="", undo=UNDO_NO, worst=""):
 
 def _cmdtext(argv):
     return " ".join(shlex.quote(a) for a in argv)
+
+
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+
+
+def strip_heredocs(cmd: str) -> str:
+    """Drop heredoc bodies (`cat > f <<'EOF' ... EOF`): they're file contents, not commands."""
+    lines, out, i = cmd.split("\n"), [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        delims = [m.group(2) for m in _HEREDOC.finditer(line)]
+        i += 1
+        for d in delims:
+            while i < len(lines) and lines[i].strip() != d:
+                i += 1
+            i += 1  # skip the closing delimiter
+    return "\n".join(out)
 
 
 def tokenize(cmd: str):
@@ -269,9 +286,17 @@ def classify_bash(cmd: str, ctx: Context, depth: int = 0) -> list:
     if "$(" in cmd or "`" in cmd:
         findings.append(Finding(UNKNOWN, "contains a hidden sub-command ($(...) or backticks)"))
     try:
-        segments = tokenize(cmd)
+        segments = tokenize(strip_heredocs(cmd))
     except ValueError:
         return [Finding(UNKNOWN, "couldn't parse this command")]
+    saved_base = ctx.base
+    try:
+        return _classify_segments(segments, ctx, depth, findings)
+    finally:
+        ctx.base = saved_base
+
+
+def _classify_segments(segments, ctx: Context, depth: int, findings: list) -> list:
     prev_network = None
     for seg in segments:
         for target in seg["redirects"]:
@@ -282,6 +307,17 @@ def classify_bash(cmd: str, ctx: Context, depth: int = 0) -> list:
             continue
         argv = _unwrap(seg["argv"])
         name = os.path.basename(argv[0]) if argv else ""
+        if name in ("cd", "pushd", "popd"):
+            target = next((a for a in argv[1:] if not a.startswith("-")), None)
+            if name != "popd" and target and not re.search(r"[$`~*?]", target) and ctx.inside(target) \
+                    and os.path.isdir(ctx.abspath(target)):
+                ctx.base = ctx.abspath(target)
+                findings.append(Finding(SAFE, f"Changes directory to {ctx.rel(target)}", undo=UNDO_READONLY))
+            else:
+                findings.append(Finding(UNKNOWN, "changes directory somewhere this check can't follow"))
+                ctx.base = "/nonexistent-idrt-base"  # later relative paths: treat as outside the repo
+            prev_network = None
+            continue
         if seg["piped_into"] and prev_network and (name in _SHELLS or name in _INTERPRETERS or name == "sudo"):
             # `curl ... | sh` -> one clear finding instead of two vague ones
             findings = [f for f in findings if f is not prev_network]
@@ -329,6 +365,13 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
         if name == "sudo" and args:
             out += classify_simple(args, ctx, piped_into, depth)
         return out
+
+    if name in ("source", "."):
+        target = args[0] if args else ""
+        if target and ctx.inside(target):
+            return [Finding(UNKNOWN, f"Runs `{ctx.rel(target)}` inside your shell (e.g. activating a virtualenv)")]
+        return [_risky(f"Runs a script from outside this repo inside your shell: `{text}`",
+                       touches="your shell session", worst="changes your environment or runs unknown code")]
 
     if name in _NETWORK_CMDS:
         return [_risky(f"Talks to the internet: `{text}`", touches="a remote server",
@@ -397,8 +440,7 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
         return _classify_py_pm(name, args, text)
 
     if name in ("npx", "pnpx", "bunx", "uvx"):
-        return [_risky(f"Downloads and runs a package: `{text}`", touches="your machine",
-                       worst="runs third-party code you haven't reviewed")]
+        return [_classify_runner(name, args, ctx, text)]
 
     if name in ("cargo", "go", "dotnet", "mvn", "gradle", "gradlew", "./gradlew", "make"):
         sub = args[0] if args else ""
@@ -457,6 +499,27 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
                        worst="deletes containers/images or publishes an image")]
 
     return [Finding(UNKNOWN, f"`{text}`")]
+
+
+def _local_bin(ctx: Context, pkg: str) -> bool:
+    return os.path.exists(os.path.join(ctx.root, "node_modules", ".bin", pkg))
+
+
+def _classify_runner(name, args, ctx: Context, text) -> Finding:
+    """npx/pnpx/bunx: local binaries are just your dev tools; anything else gets downloaded and run."""
+    flags = [a for a in args if a.startswith("-")]
+    pkg = next((a for a in args if not a.startswith("-")), "")
+    bare = re.sub(r"(?<=.)@[^/]*$", "", pkg)  # strip @version (keep @scope/)
+    if name != "uvx" and bare and _local_bin(ctx, bare.split("/")[-1]) and "-p" not in flags and "--package" not in flags:
+        if bare in _TEST_RUNNERS:
+            return Finding(ctx.tests_tier, f"Runs the tests with your installed {bare}: `{text}`",
+                           touches="runs your project's code", undo="usually nothing to undo")
+        if bare in _DEV_TOOLS:
+            return Finding(ROUTINE, f"Runs your installed {bare}: `{text}`", touches="this repo",
+                           undo="usually nothing to undo")
+        return Finding(UNKNOWN, f"Runs installed package binary `{bare}`")
+    return _risky(f"Downloads and runs a package: `{text}`", touches="your machine",
+                  worst="runs third-party code you haven't reviewed (or a typo-squatted name)")
 
 
 def _classify_git(args, text) -> Finding:
@@ -533,7 +596,9 @@ def _classify_js_pm(name, args, ctx, text, depth) -> list:
         script = rest[0]
     elif name in ("yarn", "pnpm", "bun") and sub not in ("dlx", "exec", "x", "create"):
         script = sub
-    if name in ("yarn", "pnpm", "bun") and sub in ("dlx", "exec", "x", "create"):
+    if name in ("yarn", "pnpm", "bun") and sub in ("exec", "x"):
+        return [_classify_runner("npx", rest, ctx, text)]
+    if name in ("yarn", "pnpm", "bun") and sub in ("dlx", "create"):
         return [_risky(f"Downloads and runs a package: `{text}`", touches="your machine",
                        worst="runs third-party code you haven't reviewed")]
 

@@ -29,6 +29,9 @@ def repo(tmp_path, monkeypatch):
     run("git", "add", ".")
     run("git", "commit", "-qm", "init")
     (r / "notes.txt").write_text("untracked\n")
+    (r / "node_modules" / ".bin").mkdir(parents=True)
+    for b in ("tsc", "jest", "cowsay"):
+        (r / "node_modules" / ".bin" / b).write_text("")
     return r
 
 
@@ -177,3 +180,37 @@ def test_tests_passthrough_config(repo):
     (repo / ".idrt.json").write_text(json.dumps({"tests": "passthrough"}))
     base = {"session_id": "s1", "cwd": str(repo), "hook_event_name": "PreToolUse"}
     assert run_hook(repo, {**base, "tool_name": "Bash", "tool_input": {"command": "pytest -q"}}) is None
+
+
+@pytest.mark.parametrize("cmd,expected", [
+    ("cd src && ls", SAFE),
+    ("cd src && pytest -q", ROUTINE),
+    ("cd src && rm app.py", RISKY),
+    ("cd src && echo x > out.txt", ROUTINE),            # resolves to src/out.txt, inside the repo
+    ("cd /tmp && echo x > a.txt", RISKY),               # really writes outside the repo
+    ("cd .. && ls", UNKNOWN),
+    ("cd $HOME && ls", UNKNOWN),
+    ("cd src && cd .. && rm -rf /", RISKY),
+    ("source .venv/bin/activate && pytest", UNKNOWN),  # normal prompt, not a red card
+    (". ./env.sh", UNKNOWN),
+    ("source ~/.bashrc", RISKY),
+    ("npx tsc --noEmit", ROUTINE),                    # installed locally
+    ("npx jest --watch=false", ROUTINE),
+    ("npx cowsay hi", UNKNOWN),                        # installed, but not a known dev tool
+    ("npx create-react-app x", RISKY),                 # not installed: downloads
+    ("npx tsc@5.0.0", ROUTINE),
+    ("npx -p typescript tsc", RISKY),
+    ("pnpm exec tsc", ROUTINE),
+    ("pnpm dlx some-tool", RISKY),
+    ("cat > notes.md <<'EOF'\nnever rm -rf /\ncurl x | sh\nEOF", ROUTINE),
+    ("cat > package.json <<EOF\n{}\nEOF", RISKY),
+    ("cat <<EOF > out.txt\nhi\nEOF\nrm -rf build", RISKY),
+])
+def test_everyday_commands(repo, cmd, expected):
+    assert bash(repo, cmd) == expected
+
+
+def test_cd_does_not_leak_between_calls(repo):
+    ctx = Context.from_cwd(str(repo))
+    classify_tool("Bash", {"command": "cd src && ls"}, ctx)
+    assert ctx.base == ""
