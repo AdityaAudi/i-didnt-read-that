@@ -82,7 +82,7 @@ Or with [pre-commit](https://pre-commit.com):
 
 ```yaml
 - repo: https://github.com/AdityaAudi/i-didnt-read-that
-  rev: v0.1.8
+  rev: v0.1.9
   hooks:
     - id: idrt-check
 ```
@@ -165,6 +165,7 @@ Good models often catch the obvious traps themselves. In testing, Claude refused
 - **Outside a git repo,** edits have no backup to undo with, so each risky edit is paused the first time.
 - Approval-time cards are **Claude Code only** for now. Other agents get the commit check.
 - **Searching the repo can surface secrets.** `grep -r`, `rg --hidden` and similar get a card when the folder holds a secrets file. The agent's Grep tool is paused when it would print lines from one that isn't gitignored. A folder too big to check (50,000+ files) goes to your normal prompt. Keep secrets gitignored, or out of the repo.
+- **Committed test fixtures are treated as test data.** A secret-looking file git tracks under `tests/`, `spec/`, `fixtures/` or `testdata/` (like `tests/fixtures/server.pem`) is left to your normal prompt, which usually lets the agent read it. Don't commit real keys there.
 - **Windows:** the test suite passes in CI (Python 3.12), but it hasn't been tried in a real Claude Code session there. The hook tries `python3`, then `python`, then `py -3`; with none of them, every tool call shows a hook error and gets your normal prompt. The commit check can't ask questions there (it only prints the card). macOS and Linux are tested on Python 3.9–3.13.
 - The local log (`~/.local/state/i-didnt-read-that/`) keeps commands and file paths, with tokens, passwords, keys and URL credentials **redacted**, capped at the last 5,000 entries per repo. Delete it anytime.
 

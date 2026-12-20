@@ -19,14 +19,39 @@ import json  # noqa: E402
 import os  # noqa: E402
 import time
 
+
+def _nothing_written(raw: str) -> bool:
+    """Most Bash calls write no file, so their PostToolUse needs no answer. Deciding that before loading the
+    rules saves about half of each call's run time."""
+    try:
+        data = json.loads(raw or "{}")
+        cmd = str((data.get("tool_input") or {}).get("command", ""))
+    except (ValueError, AttributeError):
+        return False
+    return data.get("hook_event_name") == "PostToolUse" and data.get("tool_name") == "Bash" and \
+        not any(hint in cmd for hint in (">", "tee", "sed", "perl"))
+
+
+_STDIN = None
+if __name__ == "__main__":
+    _STDIN = sys.stdin.read()
+    if _nothing_written(_STDIN):
+        sys.exit(0)
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from idrt import card, config, ledger  # noqa: E402
-from idrt.rules import RISKY, ROUTINE, SAFE, TIER_NAMES, Context, bash_writes, classify_tool  # noqa: E402
+from idrt.rules import RISKY, ROUTINE, SAFE, TIER_NAMES, Context, classify_tool, written_in_repo  # noqa: E402
 
 READ_LIKE = {"Read", "NotebookRead", "Grep", "Glob", "LS"}
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 RETRY_WINDOW = 15 * 60  # seconds
+# Added to every session, so the recap doesn't depend on the model choosing to load the skill (it often doesn't for
+# small edits). Kept short: it's in context for the whole session. The skill has the full rules.
+SESSION_NOTE = ("i-didnt-read-that is active. After you change files, end your reply with exactly three plain lines, "
+                "not in a code block: \"What changed: <behaviour, not lines>\", \"Check this: <the one line most likely "
+                "to be wrong, and why>\", \"Undo: <exact command>\". If it pauses an edit, explain in one or two "
+                "sentences what you're changing and why it matters, and retry once if the user says yes.")
 
 
 def _recently_explained(root, session, files) -> bool:
@@ -62,10 +87,14 @@ def main() -> int:
 
 def _main() -> int:
     try:
-        data = json.loads(sys.stdin.read() or "{}")
+        data = json.loads((sys.stdin.read() if _STDIN is None else _STDIN) or "{}")
         tool = data.get("tool_name", "")
         tin = data.get("tool_input") or {}
         cwd = data.get("cwd") or os.getcwd()
+        if data.get("hook_event_name") == "SessionStart":
+            sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                                                "additionalContext": SESSION_NOTE}}))
+            return 0
         ctx = Context.from_cwd(cwd)
         if ctx.inside(cwd):  # relative paths in a command resolve against where the agent's shell is
             ctx.base = os.path.realpath(cwd)
@@ -73,8 +102,7 @@ def _main() -> int:
             # The edit really happened (you approved it, or it was auto-allowed): this is what `idrt debt` counts.
             if tool == "Bash":
                 cmd = tin.get("command") or ""
-                paths = [ctx.abspath(p) for p in bash_writes(cmd)]
-                paths = [p for p in paths if ctx.inside(p) and os.path.isfile(p)]
+                paths = written_in_repo(cmd, ctx)  # not gitignored logs or build output
                 if paths:
                     ledger.record_call(ctx.root, data.get("session_id", ""), tool, "-", "done", cmd, paths)
                 return 0

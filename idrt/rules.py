@@ -257,8 +257,19 @@ def high_impact_reason(rel_path: str) -> str | None:
     return None
 
 
+_TEST_DIR = re.compile(r"(^|/)(tests?|specs?|fixtures?|testdata|__fixtures__)/")
+
+
+def committed_fixture(path: str, ctx: Context) -> bool:
+    """A secrets-looking file that git tracks under a test folder (`tests/fixtures/server.pem`): test data that
+    everyone with the repo already has. A tracked symlink to a real key resolves outside the folder, so it's not."""
+    return ctx.inside(path) and bool(_TEST_DIR.search(slash(ctx.rel(path)))) and ctx.tracked(path)
+
+
 def classify_read(path: str, ctx: Context) -> Finding:
     if path and secret_hits([path], ctx):
+        if committed_fixture(path, ctx):
+            return Finding(UNKNOWN, f"Reads a committed test file that looks like a secret: {ctx.rel(path)}")
         return Finding(RISKY, f"Reads a file that can hold secrets: {path}",
                        touches="your credentials or private settings",
                        undo="no, once read, the contents are in the AI's context",
@@ -301,8 +312,10 @@ _READONLY_CMDS = {
     "ls", "pwd", "cat", "head", "tail", "wc", "echo", "printf", "which", "whoami", "date", "tree", "file",
     "stat", "du", "df", "grep", "egrep", "fgrep", "rg", "ag", "diff", "sort", "uniq", "cut", "tr", "less",
     "more", "basename", "dirname", "realpath", "readlink", "uname", "true", "false", "test", "[", "type",
-    "nl", "column", "cmp", "comm", "md5sum", "sha256sum", "shasum", "hostname", "id", "jq", "yq",
+    "nl", "column", "cmp", "comm", "md5sum", "sha256sum", "shasum", "hostname", "id", "jq", "yq", "od", "hexdump",
 }
+# Show a file's name, size or type, never its contents: fine to point at a secrets file in the repo.
+_METADATA_ONLY = {"ls", "wc", "file", "stat", "du", "df", "test", "["}
 _NETWORK_CMDS = {"curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "telnet", "ftp", "http",
                  "https", "xh", "aria2c"}
 _DANGER_CMDS = {
@@ -346,24 +359,60 @@ _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 
 
 def strip_heredocs(cmd: str) -> str:
-    """Drop heredoc bodies (`cat > f <<'EOF' ... EOF`): they're file contents, not commands."""
-    lines, out, i = cmd.split("\n"), [], 0
-    while i < len(lines):
-        line = lines[i]
-        out.append(line)
-        delims = [m.group(2) for m in _HEREDOC.finditer(line)]
+    """The command as one line, the way the shell reads it: unquoted newlines become `;`, comments and heredoc
+    bodies (`cat > f <<'EOF' ... EOF`, file contents, not commands) are dropped, `\\`-newline joins lines.
+    Quotes are respected throughout: a newline or `#` inside quotes is text, and `echo '<<EOF'` is no heredoc.
+    That matters: a newline wrongly turned into `;` can hide a command, and so can a comment that runs on."""
+    out, quote, pending, i, n, word_start = [], None, [], 0, len(cmd), True
+    while i < n:
+        c = cmd[i]
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif quote == '"':
+            if c == "\\" and i + 1 < n:
+                out.append(cmd[i:i + 2])
+                i += 2
+                continue
+            quote = None if c == '"' else quote
+        elif c == "\\" and i + 1 < n:
+            if cmd[i + 1] != "\n":
+                out.append(cmd[i:i + 2])
+            i += 2
+            word_start = False
+            continue
+        elif c in "'\"":
+            quote, word_start = c, False
+        elif c == "#" and word_start:
+            j = cmd.find("\n", i)  # a comment runs to the end of its line, no further
+            i = n if j < 0 else j
+            continue
+        elif c == "\n":
+            out.append(" ; ")
+            i += 1
+            for delim in pending:  # heredoc bodies start on the next line; skip through each closing line
+                while i < n:
+                    j = cmd.find("\n", i)
+                    line, i = cmd[i:n if j < 0 else j], n if j < 0 else j + 1
+                    if line.strip() == delim:  # looser than bash, so a body never ends later than bash's
+                        break
+            pending, word_start = [], True
+            continue
+        else:
+            if c == "<" and cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and (i == 0 or cmd[i - 1] != "<"):
+                m = _HEREDOC.match(cmd, i)
+                if m:
+                    pending.append(m.group(2))
+            word_start = c in " \t;|&()<>"
+        out.append(c)
         i += 1
-        for d in delims:
-            while i < len(lines) and lines[i].strip() != d:
-                i += 1
-            i += 1  # skip the closing delimiter
-    return "\n".join(out)
+    return "".join(out)
 
 
 def tokenize(cmd: str):
     """Split a shell command into segments. Returns (segments, notes) or raises ValueError."""
-    lex = shlex.shlex(cmd.replace("\n", " ; "), posix=True, punctuation_chars=True)
+    lex = shlex.shlex(strip_heredocs(cmd), posix=True, punctuation_chars=True)
     lex.whitespace_split = True
+    lex.commenters = ""  # strip_heredocs already dropped comments; shlex would also cut words like `a#b`
     tokens = list(lex)
     segments, cur, piped_into, redirects, inputs, heredoc = [], [], False, [], [], False
     i = 0
@@ -550,9 +599,13 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
                            worst="runs on far more files than expected")]
         return [Finding(SAFE, "Searches for files", undo=UNDO_READONLY)]
 
-    if name in ("sed", "perl") and any(a.startswith("-i") for a in args):
-        files = [a for a in args[1:] if not a.startswith("-")][1:] or ["files"]
-        return [classify_write(f, ctx, verb="Rewrites") for f in files]
+    edit = _inplace(name, args) if name == "sed" else None
+    if edit:
+        files, scripts, from_file = edit
+        if from_file or not all(_plain_sed(sc) for sc in scripts):
+            return [Finding(UNKNOWN, f"`sed -i` with commands this check can't vouch for: `{text}`",
+                            touches="sed's `e` and `w` commands run programs and write other files")]
+        return [classify_write(f, ctx, verb="Rewrites") for f in files or ["files"]]
 
     if name == "awk":
         if "system(" in " ".join(args):
@@ -562,9 +615,13 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
             return [classify_read(secret[0], ctx)]
         return [Finding(SAFE, "Processes text with awk", undo=UNDO_READONLY)]
 
+    if name == "xxd" and not any(a.startswith("-r") for a in args) and \
+            len([a for a in args if not a.startswith("-")]) <= 1:
+        name = "od"  # a hex dump; `xxd -r` or `xxd in out` writes a file
     if name in _READONLY_CMDS or name in _SEARCH_CMDS:
         files = [a for a in args if not a.startswith("-")]
-        secret = secret_hits(files, ctx)
+        # File details are fine for a secrets file in the repo; a private home folder's listing still isn't.
+        secret = secret_hits([f for f in files if not ctx.inside(f)] if name in _METADATA_ONLY else files, ctx)
         if secret:
             return [classify_read(secret[0], ctx)]
         if name in _SEARCH_CMDS:
@@ -758,7 +815,7 @@ def _grep_tool(path: str, ctx: Context) -> "Finding | None":
     top = ctx.abspath(path) if path else (ctx.base or ctx.root)
     if not os.path.isdir(top):
         return None
-    committed = []  # test fixtures like tests/fixtures/server.pem: already in git, so not a reason to block
+    committed = []  # test fixtures like tests/fixtures/server.pem: test data, so not a reason to block
     found = _secret_in_tree(top, ctx, hidden=True, follow=False, ignores=True, committed=committed)
     if found is True:
         return Finding(UNKNOWN, f"Searches a folder too big to check for secrets files: Grep in {ctx.rel(top)}")
@@ -812,7 +869,7 @@ def _secret_in_tree(top: str, ctx: Context, hidden: bool, follow: bool, ignores:
                 continue
             if (sensitive_path(e.path) or (link and secret_hits([e.path], ctx))) and \
                     not (ignores and _git_ignored(e.path, ctx)):
-                if committed is not None and not link and ctx.tracked(e.path):
+                if committed is not None and not link and committed_fixture(e.path, ctx):
                     committed.append(e.path)
                     continue
                 return e.path
@@ -1047,6 +1104,75 @@ def _classify_interpreter(name, args, ctx, piped_into, text) -> list:
 
 # --------------------------------------------------------------- entry
 
+def _inplace(name, args):
+    """For `sed -i` / `perl -i`: (files, scripts, script_from_file), or None if it doesn't edit in place.
+    Handles `-i ''` and `-i .bak` (macOS), `-i.bak` and `-pi` (suffix and flags in one word), and scripts given
+    with -e/-f, where every remaining word is a file, instead of as the first word."""
+    value_flags = "ef" if name == "sed" else "eE"
+    inplace, scripts, from_file, positional, i = False, [], False, [], 0
+    while i < len(args):
+        a = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else ""
+        if a == "--":
+            positional += args[i + 1:]
+            break
+        if a.startswith("--"):
+            opt, _, val = a.partition("=")
+            inplace |= opt == "--in-place"
+            if opt in ("--expression", "--file"):
+                scripts.append(val if "=" in a else nxt)
+                from_file |= opt == "--file"
+                i += 0 if "=" in a else 1
+        elif a.startswith("-") and len(a) > 1:
+            for j, ch in enumerate(a[1:], 2):
+                if name == "perl" and ch in "MmIDdxC":  # these take the rest of the word as their value
+                    break
+                if ch == "i":
+                    inplace = True
+                    if name == "sed" and j == len(a) and (nxt == "" or re.fullmatch(r"\.[\w.-]*", nxt)):
+                        i += 1  # macOS backup suffix as its own word
+                    break  # anything after `i` in the word is the backup suffix
+                if ch in value_flags:
+                    scripts.append(a[j:] or nxt)
+                    from_file |= ch == "f"
+                    i += 0 if a[j:] else 1
+                    break
+        else:
+            positional.append(a)
+        i += 1
+    if not inplace:
+        return None
+    if scripts:
+        return positional, scripts, from_file
+    return positional[1:], positional[:1], False
+
+
+_SED_ADDR = r"(?:\d+|\$|/(?:\\.|[^/\\\n])*/)"
+_SED_CMD = re.compile(
+    rf"\s*(?:{_SED_ADDR}(?:\s*,\s*{_SED_ADDR})?\s*!?\s*)?"
+    r"(?:s([^\\\n\sA-Za-z0-9])(?:\\.|(?!\1)[^\n])*\1(?:\\.|(?!\1)[^\n])*\1[gIipmM0-9]*"  # s/a/b/ without e, w
+    r"|[dpP=]|[aic]\\?[^\n]*)"  # delete, print, line number; a/i/c text runs to the end of the line
+    r"\s*(?:[;\n]|$)")
+
+
+def _plain_sed(script: str) -> bool:
+    """Only substitutions, deletes, prints and a/i/c text: no `e` (runs a command), `w`/`W` (writes a file),
+    `r`/`R`, blocks or anything else."""
+    pos = 0
+    while pos < len(script):
+        m = _SED_CMD.match(script, pos)
+        if not m or m.end() == pos:
+            return False
+        pos = m.end()
+    return bool(script.strip())
+
+
+def written_in_repo(cmd: str, ctx: Context) -> list:
+    """Files in this repo a finished Bash command wrote, minus gitignored ones (logs, build output)."""
+    paths = [ctx.abspath(p) for p in bash_writes(cmd)]
+    return [p for p in paths if ctx.inside(p) and os.path.isfile(p) and not _git_ignored(p, ctx)]
+
+
 def bash_writes(cmd: str) -> list:
     """Files a command writes, as typed: redirects (`> f`, `>> f`), `tee f`, `sed -i … f`, `perl -i … f`.
     What `idrt debt` counts for edits made through Bash. Not exhaustive: a script can write anything."""
@@ -1059,8 +1185,9 @@ def bash_writes(cmd: str) -> list:
         out += [r for r in seg["redirects"] if not r.startswith("/dev/") and not r.isdigit()]
         argv = _unwrap(seg["argv"])
         name, args = (os.path.basename(argv[0]), argv[1:]) if argv else ("", [])
-        if name in ("sed", "perl") and any(re.match(r"^-[A-Za-z]*i", a) or a.startswith("--in-place") for a in args):
-            out += [a for a in args[1:] if not a.startswith("-")][1:]  # `-pi`, `-Ei` too; skips the script
+        edit = _inplace(name, args) if name in ("sed", "perl") else None
+        if edit:
+            out += edit[0]
         elif name == "tee":
             out += [a for a in args if not a.startswith("-")]
     return out

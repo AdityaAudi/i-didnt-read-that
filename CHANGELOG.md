@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.1.9 (audits 3 and 4)
+**Closed bypasses (these were auto-allowed before):**
+- A `#` comment in a multi-line command hid every line after it (`ls # note⏎rm -rf build` was auto-allowed),
+  and a `#` inside a word (`echo a#b`) cut the command short. Comments now end at their line, as in the shell.
+- Quoted text that looked like a heredoc (`echo '<<EOF'`) hid the lines after it. Heredocs are only recognised
+  outside quotes and comments.
+- Newlines inside quoted arguments were read as command separators, which let a two-line sed script
+  (`1a text⏎e cmd`) pass as plain text. Quoted newlines are now kept as text.
+- `sed -i` with GNU sed commands that run programs or touch other files: `1e cmd`, `s/a/b/e`, `s/a/b/w file`,
+  `w`/`W`/`r`/`R`, `{…}` blocks, or a script from a file (`-f`). These now go to the normal prompt. `sed -i` stays
+  auto-allowed for plain substitutions, deletes, prints and a/i/c text.
+
+**Fixes:**
+- A SessionStart hook adds the three-line recap rule to every session, so it no longer depends on the model
+  choosing to load the skill (it often didn't for small edits).
+- `file`, `wc`, `stat`, `ls`, `du` on a secrets file in the repo no longer prompt: they never show its contents.
+  `od`, `hexdump` and `xxd` (one file, no `-r`) count as reads.
+- README: committed secret-looking files under test folders are treated as test data.
+- `sed -i` arguments are parsed properly: macOS `sed -i '' …` and `-i .bak`, `-i.bak`, `-Ei`, `-e`/`--expression`
+  scripts. Before, the sed script was taken for a file name ("Rewrites s/a/b").
+- Reading a committed test fixture that looks like a secret (`tests/fixtures/server.pem`) goes to the normal prompt
+  instead of being blocked, the same as the Grep tool. Committed keys outside test folders are still blocked.
+- `idrt debt` skips gitignored files written through Bash (logs, build output).
+- The after-each-Bash hook returns early when the command can't have written a file (17ms instead of 40ms).
+- `/stats` on a fresh session says to try again later, not to run `idrt` in a terminal plugin users may not have.
+- Tests: the config test sets `USERPROFILE` too, so it passes on Windows (CI was red on 0.1.8).
+
 ## 0.1.8 (team rollout audit)
 **Closed bypasses (these were auto-allowed or showed no card before):**
 - The agent's Grep tool in content mode is checked like `grep -r`: if the folder holds a secrets file that isn't

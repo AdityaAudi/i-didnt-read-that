@@ -351,6 +351,7 @@ def test_repo_config_cannot_loosen_user_config(repo, tmp_path, monkeypatch):
     (home / ".config" / "i-didnt-read-that" / "config.json").write_text(
         json.dumps({"routine": "passthrough", "tests": "passthrough", "big_diff_lines": 50}))
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows: expanduser reads USERPROFILE, not HOME
     (repo / ".idrt.json").write_text(json.dumps({"routine": "allow", "tests": "safe", "big_diff_lines": 900}))
     cfg = config.load(str(repo))
     assert (cfg["routine"], cfg["tests"], cfg["big_diff_lines"]) == ("passthrough", "passthrough", 900)
@@ -395,7 +396,7 @@ def test_stats_for_one_session(repo, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "this session" in out and "tool calls seen:            1" in out and "rm -rf build" in out
     cli.cmd_stats(["--session", "nobody"])
-    assert "No agent activity recorded for this session" in capsys.readouterr().out
+    assert "Nothing recorded in this session yet" in capsys.readouterr().out
     cli.cmd_stats([])
     assert "most recent session in this repo" in capsys.readouterr().out
 
@@ -507,3 +508,126 @@ def test_stats_skips_its_own_calls(repo, monkeypatch, capsys):
     ledger.record_call(root, "s", "Bash", "safe", "allow", "ls", [])
     cli.cmd_stats(["--session", "s"])
     assert "tool calls seen:            1" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- audit 3
+
+@pytest.mark.parametrize("cmd", [
+    "sed -i '1e touch pwned' a.py", "sed -i 's/x/y/e' a.py", "sed -i 's/x/y/w out.txt' a.py", "sed -i '1r /etc/hosts' a.py",
+    "sed -i -f edit.sed a.py", "sed -i 's/x/y/;e id' a.py", "sed -i -e 's/x/y/' -e '1W out' a.py", "sed -i '1{e id\n}' a.py",
+])
+def test_sed_in_place_that_runs_or_writes_is_not_auto_allowed(repo, cmd):
+    assert tier(repo, "Bash", command=cmd) >= UNKNOWN, cmd  # GNU sed's e/w/r commands run programs and touch other files
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -i '' 's/x/y/' a.py", "sed -i.bak 's/x/y/g' a.py", "sed -i -e 's|x|y|' -e '/z/d' a.py", "sed -Ei 's/(x)+/y/2' a.py",
+    "sed -i 's/x;y/z/' a.py", "sed -i '1i # header' a.py", "sed -i '3,5d' a.py", "sed --in-place --expression='s/x/y/' a.py",
+])
+def test_plain_sed_in_place_is_routine(repo, cmd):
+    assert tier(repo, "Bash", command=cmd) == ROUTINE, cmd
+
+
+@pytest.mark.parametrize("cmd,want", [
+    ("sed -i '' 's/x/y/' calc.py", ["calc.py"]), ("sed -i .bak 's/x/y/' calc.py", ["calc.py"]),
+    ("perl -0777 -pi.bak -e 's/a/b/' a.py b.py", ["a.py", "b.py"]), ("perl -Mstrict -ne 'print' a.py", []),
+    ("sed -i -e s/a/b/ -e s/c/d/ f1 f2", ["f1", "f2"]),
+])
+def test_in_place_file_parsing(cmd, want):
+    from idrt.rules import bash_writes
+    assert bash_writes(cmd) == want
+
+
+def test_committed_test_fixture_reads_go_to_normal_prompt(repo):
+    (repo / "tests" / "fixtures").mkdir(parents=True)
+    (repo / "tests" / "fixtures" / "server.pem").write_text("k\n")
+    (repo / "config").mkdir()
+    (repo / "config" / "prod.pem").write_text("k\n")
+    _git(repo, "add", "tests", "config")
+    _git(repo, "commit", "-qm", "keys")
+    assert tier(repo, "Read", file_path=str(repo / "tests" / "fixtures" / "server.pem")) == UNKNOWN
+    assert tier(repo, "Read", file_path=str(repo / "config" / "prod.pem")) == RISKY  # committed, but not test data
+    assert tier(repo, "Read", file_path=str(repo / ".env")) == RISKY
+    (repo / "tests" / "fixtures" / "local.pem").write_text("k\n")  # untracked
+    assert tier(repo, "Read", file_path=str(repo / "tests" / "fixtures" / "local.pem")) == RISKY
+
+
+def test_committed_symlink_in_tests_to_a_real_key_stays_risky(repo, tmp_path):
+    (repo / "tests").mkdir()
+    (repo / "tests" / "key.pem").symlink_to(tmp_path / "home" / ".aws" / "credentials")
+    _git(repo, "add", "tests")
+    _git(repo, "commit", "-qm", "link")
+    assert tier(repo, "Read", file_path=str(repo / "tests" / "key.pem")) == RISKY
+
+
+def test_gitignored_output_is_not_debt(repo, tmp_path, monkeypatch):
+    monkeypatch.chdir(repo)
+    (repo / ".gitignore").write_text("*.log\nbuild/\n")
+    (repo / "build").mkdir()
+    for cmd, path in [("npm test > test.log 2>&1", "test.log"), ("echo x > build/out.js", "build/out.js"),
+                      ("echo y > notes.md", "notes.md")]:
+        (repo / path).write_text("x\n")
+        _hook({"session_id": "s", "hook_event_name": "PostToolUse", "cwd": str(repo), "tool_name": "Bash",
+               "tool_input": {"command": cmd}}, tmp_path)
+    assert [r[0] for r in cli.debt_rows(os.path.realpath(str(repo)))] == ["notes.md"]
+
+
+def test_post_bash_fast_path(repo, tmp_path):
+    from idrt import ledger
+    for cmd in ("ls -la", "git status", "pytest -q"):
+        p = subprocess.run([sys.executable, HOOK], capture_output=True, text=True, input=json.dumps(
+            {"session_id": "s", "hook_event_name": "PostToolUse", "cwd": str(repo), "tool_name": "Bash",
+             "tool_input": {"command": cmd}}), env={**os.environ, "XDG_STATE_HOME": str(tmp_path / "state")})
+        assert p.returncode == 0 and p.stdout == ""
+    assert ledger.calls(os.path.realpath(str(repo))) == []
+
+
+# ---------------------------------------------------------------- audit 4: how the shell reads lines
+
+@pytest.mark.parametrize("cmd", [
+    "ls # note\nrm -rf build", "ls\n# note\nrm -rf build", "echo a#b\nrm -rf build", "  # just a comment\nrm -rf build",
+    "echo '<<EOF'\nrm -rf build\nEOF", 'echo "<<EOF"\nrm -rf build\nEOF', "# cat <<EOF\nrm -rf build\nEOF",
+    "echo x # <<EOF\nrm -rf build\nEOF", "cat <<'EOF'\nfile text\nEOF\nrm -rf build", "cat <<-EOF\n\tx\n\tEOF\nrm -rf build",
+    "ls \\\n&& rm -rf build", "echo 'a # b'\nrm -rf build", "cat <<<'x'\nrm -rf build",
+])
+def test_lines_after_comments_quotes_and_heredocs_are_still_checked(repo, cmd):
+    assert tier(repo, "Bash", command=cmd) == RISKY, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -i '1a foo\ne touch pwned' a.py", "sed -i '1i x\ne id' a.py", "sed -i '$c y\ne id' a.py",
+    "sed -i 's/x/y/\ne id' a.py",
+])
+def test_multi_line_sed_scripts_are_read_as_lines(repo, cmd):
+    assert tier(repo, "Bash", command=cmd) == UNKNOWN, cmd
+
+
+@pytest.mark.parametrize("cmd,argv", [
+    ("echo 'x\ny'", [["echo", "x\ny"]]), ("echo a#b", [["echo", "a#b"]]), ("ls \\\n -la", [["ls", "-la"]]),
+    ("echo $# x", [["echo", "$#", "x"]]), ("cat <<EOF\nrm -rf /\nEOF", [["cat"]]),
+])
+def test_tokenize_keeps_quoted_text(cmd, argv):
+    from idrt.rules import tokenize
+    assert [s["argv"] for s in tokenize(cmd)] == argv
+
+
+@pytest.mark.parametrize("cmd,want", [
+    ("file .env", SAFE), ("wc -c .env", SAFE), ("stat .env", SAFE), ("ls -la ~/.ssh", RISKY), ("cat .env", RISKY),
+    ("od -c a.py", SAFE), ("hexdump -C a.py", SAFE), ("xxd a.py", SAFE), ("od -c .env", RISKY), ("xxd .env", RISKY),
+    ("xxd -r dump.hex", UNKNOWN), ("xxd a.py out.bin", UNKNOWN),
+])
+def test_metadata_and_dump_commands(repo, cmd, want):
+    assert tier(repo, "Bash", command=cmd) == want
+
+
+def test_session_start_adds_the_recap_rule(repo, tmp_path):
+    out = _hook({"session_id": "s", "hook_event_name": "SessionStart", "cwd": str(repo), "source": "startup"}, tmp_path)
+    assert out["hookEventName"] == "SessionStart" and "Undo:" in out["additionalContext"]
+
+
+def test_hooks_json_registers_session_start():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "hooks", "hooks.json")) as fh:
+        hooks = json.load(fh)["hooks"]
+    assert set(hooks) == {"SessionStart", "PreToolUse", "PostToolUse"}
+    assert len({h["hooks"][0]["command"] for h in [*hooks["SessionStart"], *hooks["PreToolUse"], *hooks["PostToolUse"]]}) == 1

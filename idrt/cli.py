@@ -48,7 +48,7 @@ def cmd_stats(argv) -> int:
         calls = [c for c in calls if c.get("session") == want]
         scope = "this session"
         if not calls:
-            print("No agent activity recorded for this session yet. Try `idrt stats --all`.")
+            print("Nothing recorded in this session yet. Run /i-didnt-read-that:stats again later.")
             return 0
     else:  # several sessions can share a repo, so this is whichever one wrote last
         last = calls[-1].get("session")
