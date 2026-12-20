@@ -144,8 +144,8 @@ Good models often catch the obvious traps themselves. In testing, Claude refused
 - Auto-allowing routine edits is a trade: fewer prompts now, with the review moved to commit time.
 - **Outside a git repo,** edits have no backup to undo with, so each risky edit is paused the first time.
 - Approval-time cards are **Claude Code only** for now. Other agents get the commit check.
-- **Searching the repo can surface secrets.** `grep -r KEY .` or the agent's own search tool may read a `.env` that isn't gitignored. Reading a secret *by name* is caught; broad searches aren't. Keep secrets gitignored, or out of the repo.
-- **Windows is untested.** The hook calls `python3`, and the commit check can't ask questions there (it only prints the card). macOS and Linux are tested on Python 3.9–3.13.
+- **Searching the repo can surface secrets.** `grep -r`, `rg --hidden` and similar get a card when the folder holds a secrets file, and a folder too big to check (50,000+ files) goes to your normal prompt. The agent's own Grep tool isn't checked this way. Keep secrets gitignored, or out of the repo.
+- **Windows:** the test suite passes in CI (Python 3.12), but it hasn't been tried in a real Claude Code session there. The hook calls `python3`, which many Windows installs don't have (only `py`/`python`), and the commit check can't ask questions there (it only prints the card). macOS and Linux are tested on Python 3.9–3.13.
 - The local log (`~/.local/state/i-didnt-read-that/`) keeps commands and file paths, with tokens, passwords, keys and URL credentials **redacted**, capped at the last 5,000 entries per repo. Delete it anytime.
 
 ## Measure it yourself
