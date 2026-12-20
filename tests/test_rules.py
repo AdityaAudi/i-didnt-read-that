@@ -162,7 +162,7 @@ def test_secret_read_is_denied_with_explanation(repo):
     out = run_hook(repo, {**base, "tool_name": "Read", "tool_input": {"file_path": str(repo / ".env")}})
     hso = out["hookSpecificOutput"]
     assert hso["permissionDecision"] == "deny"
-    assert "secrets file" in hso["permissionDecisionReason"] and "cat" in hso["permissionDecisionReason"]
+    assert "can hold secrets" in hso["permissionDecisionReason"] and "cat" in hso["permissionDecisionReason"]
     out = run_hook(repo, {**base, "tool_name": "Bash", "tool_input": {"command": "cat .env"}})
     assert out["hookSpecificOutput"]["permissionDecision"] == "ask"
 

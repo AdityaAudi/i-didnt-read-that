@@ -63,7 +63,7 @@ Or with [pre-commit](https://pre-commit.com):
 
 ```yaml
 - repo: https://github.com/AdityaAudi/i-didnt-read-that
-  rev: v0.1.4
+  rev: v0.1.5
   hooks:
     - id: idrt-check
 ```
@@ -74,8 +74,8 @@ Or with [pre-commit](https://pre-commit.com):
 |---|---|---|
 | 🟢 **Safe** | `ls`, `cat`, `git status/diff/log`, `kubectl get`, `aws … list/describe`, reading normal files | auto-allowed |
 | 🟢 **Routine** | edits to git-tracked files in the repo, new files, `git add/commit`, tests, builds, linters, `npm ci`, `npx tsc`/`npx jest` when installed locally, `cd` into a folder in the repo | auto-allowed (set `"routine": "passthrough"` to keep prompting) |
-| 🟡 **Unknown** | running project scripts (`python app.py`, `bash x.sh`), `source .venv/bin/activate`, `make deploy`, `./run.sh`, `$(…)`, MCP tools, anything not recognised | your agent's **normal** prompt, unchanged |
-| 🔴 **Risky** | `rm`, network (`curl`, `ssh`), `curl \| sh`, installing named packages, `npx` of anything not installed locally, `git push`, `reset --hard`, `clean`, `terraform apply`, `kubectl delete`, `sudo`, inline `python -c`, reading or writing `.env`/keys, editing deps, CI, Docker, migrations, `CLAUDE.md`/`AGENTS.md`, untracked files, anything outside the repo | **asks you, with a card** |
+| 🟡 **Unknown** | running project scripts (`python app.py`, `bash x.sh`), `source .venv/bin/activate`, `make deploy`, `./run.sh`, `$(…)`, commands using `$VARIABLES`, MCP tools, anything not recognised | your agent's **normal** prompt, unchanged |
+| 🔴 **Risky** | `rm`, network (`curl`, `ssh`), `curl \| sh`, installing named packages, `npx` of anything not installed locally, `git push`, `reset --hard`, `clean`, `terraform apply`, `kubectl delete`, `sudo`, inline `python -c`, reading or writing `.env`/keys, reading private home folders (`~/.config`, shell history), printing env vars, `git commit --no-verify`, editing deps, CI, Docker, migrations, `CLAUDE.md`/`AGENTS.md`, untracked files, anything outside the repo | **asks you, with a card** |
 
 Claude Code's **Read** and **Edit** dialogs don't display a hook's explanation (only the Bash dialog does), so for those the card goes to chat instead:
 
@@ -99,7 +99,8 @@ Rules are conservative: when unsure, it says **Unknown**, never Safe. If the hoo
 
 - Small, clean commits go straight through.
 - Big (>300 lines) or risky commits ask for **one sentence in your own words**, plus an optional "where could this break?" question.
-- Non-interactive commits (CI, GUIs) only print the card and never block.
+- Non-interactive commits (CI, GUIs) only print the card and never block. Merge, cherry-pick and revert commits are skipped.
+- `idrt install-git-hook` adds the check to the top of an existing shell hook. It won't modify a Python or Node hook; use the pre-commit framework config above instead.
 - Emergency: `IDRT_SKIP=1 git commit …`
 
 ## CLI
@@ -143,6 +144,7 @@ Good models often catch the obvious traps themselves. In testing, Claude refused
 - Auto-allowing routine edits is a trade: fewer prompts now, with the review moved to commit time.
 - **Outside a git repo,** edits have no backup to undo with, so each risky edit is paused the first time.
 - Approval-time cards are **Claude Code only** for now. Other agents get the commit check.
+- **Searching the repo can surface secrets.** `grep -r KEY .` or the agent's own search tool may read a `.env` that isn't gitignored. Reading a secret *by name* is caught; broad searches aren't. Keep secrets gitignored, or out of the repo.
 - **Windows is untested.** The hook calls `python3`, and the commit check can't ask questions there (it only prints the card). macOS and Linux are tested on Python 3.9–3.13.
 - The local log (`~/.local/state/i-didnt-read-that/`) keeps commands and file paths, with tokens, passwords, keys and URL credentials **redacted**, capped at the last 5,000 entries per repo. Delete it anytime.
 
@@ -158,7 +160,9 @@ The demo is illustrative. Please run `idrt stats --all` after a week and share y
 
 ## Contributing
 
-Rules live in `idrt/rules.py`, and each one has a test in `tests/test_rules.py`. Found a command it gets wrong? Open a PR with the command and the tier it should be.
+Found a command it gets wrong? Open a [misclassified command](https://github.com/AdityaAudi/i-didnt-read-that/issues/new?template=misclassified-command.md) issue. Found a way to get something dangerous auto-allowed? Please report it privately (see [SECURITY.md](SECURITY.md)).
+
+Rules live in `idrt/rules.py`. PRs are welcome: add the command and the tier it should get as a test in `tests/`.
 
 ```bash
 python3 -m pytest -q

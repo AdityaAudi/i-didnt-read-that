@@ -77,7 +77,8 @@ def debt_rows(root: str):
             status = " (deleted)"
         else:
             continue  # never created, or already cleaned up
-        num = subprocess.run(["git", "-C", root, "diff", "--numstat", "HEAD", "--", f], capture_output=True, text=True)
+        num = subprocess.run(["git", "-C", root, "diff", "--numstat", "HEAD", "--", f], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace")
         lines = 0
         for ln in num.stdout.splitlines():
             a, b, *_ = ln.split("\t")
@@ -113,11 +114,22 @@ def cmd_review(argv) -> int:
     return 0
 
 
-HOOK_SNIPPET = """
-# >>> i-didnt-read-that >>>
+HOOK_SNIPPET = """# >>> i-didnt-read-that >>>
 {python} -m idrt.cli check || exit $?
 # <<< i-didnt-read-that <<<
 """
+_SHELLS = ("sh", "bash", "zsh", "dash", "ksh")
+
+
+def _is_shell_script(text: str) -> bool:
+    first = text.splitlines()[0] if text.strip() else ""
+    if not first.startswith("#!"):
+        return not text.strip()
+    parts = first[2:].strip().split()
+    prog = os.path.basename(parts[0]) if parts else ""
+    if prog == "env" and len(parts) > 1:
+        prog = os.path.basename(parts[1])
+    return prog in _SHELLS
 
 
 def cmd_install_git_hook(argv) -> int:
@@ -126,17 +138,36 @@ def cmd_install_git_hook(argv) -> int:
     if git_dir.returncode != 0:
         print("Not a git repo.")
         return 1
-    hooks = os.path.join(root, git_dir.stdout.strip())
+    hooks = git_dir.stdout.strip()
+    hooks = hooks if os.path.isabs(hooks) else os.path.join(root, hooks)
     os.makedirs(hooks, exist_ok=True)
     path = os.path.join(hooks, "pre-commit")
     pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     python = f'PYTHONPATH="{pkg_parent}${{PYTHONPATH:+:$PYTHONPATH}}" "{sys.executable}"'
-    existing = open(path, encoding="utf-8").read() if os.path.exists(path) else "#!/bin/sh\n"
+    snippet = HOOK_SNIPPET.format(python=python)
+    existing = ""
+    if os.path.exists(path):
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            existing = fh.read()
     if "i-didnt-read-that" in existing:
         print("Already installed in", path)
         return 0
+    if existing and not _is_shell_script(existing):
+        print(f"Not changed: {path} isn't a shell script, so adding to it would break it.\n"
+              "Run this from your hook instead, or use the pre-commit framework (see README):\n\n"
+              f"    {sys.executable} -m idrt.cli check")
+        return 1
+    if existing:
+        # Insert right after the shebang, so an `exit 0` later in the hook can't skip the check.
+        lines = existing.splitlines(keepends=True)
+        if lines and lines[0].startswith("#!"):
+            new = lines[0] + (("" if lines[0].endswith("\n") else "\n")) + snippet + "".join(lines[1:])
+        else:
+            new = snippet + existing
+    else:
+        new = "#!/bin/sh\n" + snippet
     with open(path, "w", encoding="utf-8") as fh:
-        fh.write(existing.rstrip("\n") + "\n" + HOOK_SNIPPET.format(python=python))
+        fh.write(new)
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     print("✓ commit check added to", path)
     return 0
@@ -156,5 +187,16 @@ def main(argv=None) -> int:
     return table[cmd](rest)
 
 
+def _entry() -> int:
+    try:
+        return main()
+    except BrokenPipeError:  # e.g. `idrt stats | head`
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+        return 0
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_entry())

@@ -42,8 +42,22 @@ def load(root: str | None = None) -> dict:
                 cfg.update({k: v for k, v in data.items() if k in DEFAULTS})
         except (OSError, ValueError):
             continue
-    if cfg["routine"] not in ("allow", "passthrough", "ask"):
-        cfg["routine"] = "allow"
+    return _validate(cfg)
+
+
+def _validate(cfg: dict) -> dict:
+    """Fall back to the default for any value with the wrong type or an unknown choice."""
+    if not isinstance(cfg.get("routine"), str) or cfg["routine"] not in ("allow", "passthrough", "ask"):
+        cfg["routine"] = DEFAULTS["routine"]
+    if not isinstance(cfg.get("tests"), str) or cfg["tests"] not in _TIERS:
+        cfg["tests"] = DEFAULTS["tests"]
+    for k in ("big_diff_lines", "big_diff_files"):
+        v = cfg.get(k)
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            cfg[k] = DEFAULTS[k]
+    for k in ("require_explanation", "quiz"):
+        if not isinstance(cfg.get(k), bool):
+            cfg[k] = DEFAULTS[k]
     return cfg
 
 

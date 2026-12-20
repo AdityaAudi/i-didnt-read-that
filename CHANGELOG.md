@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.5 (security and robustness audit)
+**Closed bypasses (these were auto-allowed before):**
+- Process substitution (`cat x > >(bash)`, `sh <(curl …)`) now goes to the normal prompt.
+- Secret reads through globs (`cat .en*`), input redirects (`sort < .env`), `awk`, and symlinks pointing at secrets.
+- Copying or linking a secret elsewhere (`cp .env public/`, `ln -s ~/.ssh/id_rsa …`).
+- Writing files that run automatically later: `.husky/`, `.githooks/`, `.pre-commit-config.yaml`, `lefthook.yml`, `build.rs`, `node_modules/`, `.venv/`.
+- Editing `.idrt.json` (the tool's own settings) is now paused like other risky edits.
+- `git diff/log --output=…` and other git options that write files or run programs.
+- Brace expansion (`cat .{env,x}`) and git object paths (`git show HEAD:.env`, `git cat-file -p HEAD:.env`).
+- Skipping the commit check: `git commit --no-verify` / `-n`, `HUSKY=0`, `IDRT_SKIP=1`, `SKIP=…`, and changing `core.hooksPath`.
+- Dumping your environment (`env`, `printenv`, `set`, `export -p`, `/proc/self/environ`).
+- Reading private files in your home folder: shell histories, `~/.config/*` (e.g. the GitHub CLI token), macOS Keychains and cookies. Repos that live inside a dot-folder (like `~/.dotfiles`) aren't affected.
+- Commands that use `$VARIABLES` or `$'…'` quoting go to the normal prompt, since the real paths can't be checked.
+
+**Robustness:**
+- Very long commands (over 20,000 characters) are no longer parsed; they go to the normal prompt instantly instead of stalling the hook.
+- The hook can't crash on any input. It falls back to your normal prompt.
+- Commit check: non-UTF-8 files, binary files, spaces and accents in file names are handled. A bad `.idrt.json` falls back to the defaults. Any internal error skips the check instead of blocking your commit.
+- Merge, cherry-pick and revert commits are no longer checked.
+- Pressing Ctrl+C at the commit question cancels cleanly.
+- The hook exits quietly on Python older than 3.8 instead of erroring on every tool call.
+- Added SECURITY.md (private reporting for bypasses) and an issue template for misclassified commands.
+- `idrt install-git-hook` now inserts the check at the top of an existing shell hook, so an `exit 0` can't skip it. It refuses to touch non-shell hooks (Python, Node) instead of breaking them, and it respects `core.hooksPath` (husky).
+
 ## 0.1.4
 - `cd` into a folder inside the repo is understood, and later relative paths resolve from there. `cd` anywhere else means the rest of the command is never auto-allowed.
 - `npx`/`pnpm exec`/`yarn exec` of a locally installed tool (`tsc`, `jest`, `eslint`…) is routine, not a red card. Anything not installed locally still gets the card.

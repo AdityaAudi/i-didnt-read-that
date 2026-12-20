@@ -10,9 +10,13 @@ Reads the tool call on stdin and answers with one of:
 
 It fails open to the *normal prompt*, never to "allow": any error means no output.
 """
-import json
-import os
 import sys
+
+if sys.version_info < (3, 8):  # too old to run this; leave every decision to the normal prompt
+    sys.exit(0)
+
+import json  # noqa: E402
+import os  # noqa: E402
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -50,6 +54,13 @@ def decide(tier: int, cfg: dict) -> str:
 
 
 def main() -> int:
+    try:
+        return _main()
+    except Exception:  # never break the agent; fall back to the normal prompt
+        return 0
+
+
+def _main() -> int:
     try:
         data = json.loads(sys.stdin.read() or "{}")
         tool = data.get("tool_name", "")

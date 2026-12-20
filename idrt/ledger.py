@@ -110,13 +110,13 @@ def _rel(root: str, f: str) -> str:
 def record_call(root, session, tool, tier, decision, summary, files) -> None:
     _append(ledger_path(root), {
         "ts": time.time(), "session": session, "tool": tool, "tier": tier,
-        "decision": decision, "summary": redact(summary or "")[:300],
+        "decision": decision, "summary": redact((summary or "")[:2000])[:300],
         "files": [_rel(root, f) for f in (files or [])],
     })
 
 
 def record_review(root, files, how, note="") -> None:
-    _append(reviews_path(root), {"ts": time.time(), "files": list(files), "how": how, "note": redact(note)[:500]})
+    _append(reviews_path(root), {"ts": time.time(), "files": list(files), "how": how, "note": redact(note[:2000])[:500]})
 
 
 def calls(root, tail_bytes: int | None = None) -> list:

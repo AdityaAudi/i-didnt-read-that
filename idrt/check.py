@@ -48,8 +48,21 @@ class Report:
 
 
 def _git(*args, cwd=None) -> str:
-    out = subprocess.run(["git", *args], capture_output=True, text=True, cwd=cwd)
+    try:
+        out = subprocess.run(["git", "-c", "core.quotePath=false", *args], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", cwd=cwd)
+    except OSError:
+        return ""
     return out.stdout if out.returncode == 0 else ""
+
+
+def _in_progress_operation(root: str) -> str | None:
+    """Merge/cherry-pick/revert commits replay existing work; don't quiz people about them."""
+    for name, label in (("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")):
+        p = _git("rev-parse", "--git-path", name, cwd=root).strip()
+        if p and os.path.exists(p if os.path.isabs(p) else os.path.join(root, p)):
+            return label
+    return None
 
 
 def parse_diff(diff: str) -> list:
@@ -151,11 +164,28 @@ def _ask(tty, prompt: str) -> str:
 
 
 def run(cwd: str | None = None, out=sys.stderr) -> int:
+    """The commit check is advisory: an internal error must never block a commit."""
+    try:
+        return _run(cwd, out)
+    except KeyboardInterrupt:
+        print("\n   Commit cancelled.", file=out)
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        print(f"i-didnt-read-that: commit check skipped (internal error: {exc.__class__.__name__}). "
+              "Please report it at https://github.com/AdityaAudi/i-didnt-read-that/issues", file=out)
+        return 0
+
+
+def _run(cwd: str | None = None, out=sys.stderr) -> int:
     if os.environ.get("IDRT_SKIP"):
         return 0
     root = _git("rev-parse", "--show-toplevel", cwd=cwd).strip()
     if not root:
         print("idrt: not a git repo", file=out)
+        return 0
+    op = _in_progress_operation(root)
+    if op:
+        print(f"i-didnt-read-that: {op} commit, skipping the check.", file=out)
         return 0
     cfg = config.load(root)
     files = parse_diff(_git("diff", "--cached", "-U0", "--no-color", "--no-ext-diff", cwd=root))

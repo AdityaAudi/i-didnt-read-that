@@ -10,6 +10,7 @@ The rules are deliberately conservative: when unsure, return UNKNOWN, never SAFE
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import re
@@ -19,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 SAFE, ROUTINE, UNKNOWN, RISKY = 0, 1, 2, 3
+MAX_COMMAND_CHARS = 20_000
 TIER_NAMES = {SAFE: "safe", ROUTINE: "routine", UNKNOWN: "unknown", RISKY: "risky"}
 
 UNDO_READONLY = "nothing to undo (read-only)"
@@ -106,7 +108,10 @@ _ENV_TEMPLATE = re.compile(r"\.env\.(example|sample|template|dist|defaults)$", r
 _SENSITIVE_NAME = re.compile(
     r"(^|/)(\.env(\.[\w.-]+)?|\.envrc|id_rsa|id_ed25519|id_ecdsa|id_dsa|[^/]*\.pem|[^/]*\.key|[^/]*\.p12|"
     r"[^/]*\.pfx|\.npmrc|\.pypirc|\.netrc|\.git-credentials|credentials(\.json)?|"
-    r"secrets?\.(ya?ml|json|toml)|kubeconfig|service[-_]account[^/]*\.json)$", re.I)
+    r"secrets?\.(ya?ml|json|toml)|kubeconfig|service[-_]account[^/]*\.json|"
+    r"\.[a-z_]*history|\.lesshst|environ)$", re.I)
+# Private folders in your home directory: dot-folders (tokens, histories, app configs) and macOS keychains/cookies.
+_HOME_PRIVATE = re.compile(r"^(\.[^/]+|Library/(Keychains|Cookies|Application Support|Containers|Group Containers))(/|$)")
 _SENSITIVE_DIRS = ["~/.ssh", "~/.aws", "~/.kube", "~/.config/gcloud", "~/.azure", "~/.docker", "~/.gnupg"]
 
 # (pattern, why it matters)
@@ -123,6 +128,12 @@ _HIGH_IMPACT = [
     (re.compile(r"(^|/)(CLAUDE\.md|AGENTS\.md|\.cursorrules|\.claude/|\.cursor/|\.github/copilot-instructions\.md)"),
      "changes the instructions your AI follows in every future session"),
     (re.compile(r"(^|/)\.git/"), "edits git's own internals"),
+    (re.compile(r"(^|/)(\.husky/|\.githooks/|\.lefthook/|\.pre-commit-config\.ya?ml$|lefthook[^/]*\.ya?ml$)"),
+     "git hooks run automatically on your next commit"),
+    (re.compile(r"(^|/)build\.rs$"), "build scripts run automatically on every build"),
+    (re.compile(r"(^|/)(node_modules|\.venv|venv|\.tox|site-packages)/"),
+     "installed dependencies and their executables run as your tools"),
+    (re.compile(r"(^|/)\.idrt\.json$"), "changes i-didnt-read-that's own safety settings"),
 ]
 
 
@@ -139,6 +150,52 @@ def sensitive_path(p: str) -> bool:
     return False
 
 
+def expand_braces(token: str, limit: int = 64) -> list:
+    """`.{env,x}` -> ['.env', '.x'] (comma form only; enough to see what the shell will open)."""
+    m = re.search(r"\{([^{}]*,[^{}]*)\}", token)
+    if not m or limit <= 0:
+        return [token]
+    out = []
+    for part in m.group(1).split(","):
+        out += expand_braces(token[:m.start()] + part + token[m.end():], limit // 2)
+        if len(out) >= limit:
+            break
+    return out[:limit]
+
+
+def home_private(p: str) -> bool:
+    home = os.path.realpath(os.path.expanduser("~"))
+    a = os.path.realpath(os.path.expanduser(p))
+    if not a.startswith(home + os.sep):
+        return False
+    return bool(_HOME_PRIVATE.match(os.path.relpath(a, home)))
+
+
+def secret_hits(paths, ctx: "Context") -> list:
+    """Paths (as typed) that point at a secret: by name, through a symlink, via a glob like `.en*` or braces like
+    `.{env,x}`, or anything in a private folder of your home directory (outside this repo)."""
+    hits = []
+    for p in paths:
+        if not p or p.startswith("-"):
+            continue
+        cands = []
+        for b in expand_braces(p):
+            cands.append(b)
+            if any(ch in b for ch in "*?["):
+                exp = os.path.expanduser(b)
+                pat = exp if os.path.isabs(exp) else os.path.join(ctx.base or ctx.root, exp)
+                try:
+                    cands += glob.glob(pat)[:200]
+                except (OSError, re.error):
+                    pass
+        for c in cands:
+            if sensitive_path(c) or sensitive_path(ctx.abspath(c)) or \
+                    (home_private(ctx.abspath(c)) and not ctx.inside(c)):
+                hits.append(p)
+                break
+    return hits
+
+
 def high_impact_reason(rel_path: str) -> str | None:
     for pat, why in _HIGH_IMPACT:
         if pat.search(rel_path):
@@ -147,9 +204,9 @@ def high_impact_reason(rel_path: str) -> str | None:
 
 
 def classify_read(path: str, ctx: Context) -> Finding:
-    if path and sensitive_path(path):
-        return Finding(RISKY, f"Reads a secrets file: {path}",
-                       touches="your credentials",
+    if path and secret_hits([path], ctx):
+        return Finding(RISKY, f"Reads a file that can hold secrets: {path}",
+                       touches="your credentials or private settings",
                        undo="no, once read, the contents are in the AI's context",
                        worst="secrets get sent to your model provider and may end up in logs or code")
     return Finding(SAFE, f"Reads {path or 'files'}", undo=UNDO_READONLY)
@@ -159,7 +216,7 @@ def classify_write(path: str, ctx: Context, verb: str = "Edits") -> Finding:
     if not path:
         return Finding(UNKNOWN, f"{verb} a file")
     shown = ctx.rel(path)
-    if sensitive_path(path):
+    if secret_hits([path], ctx):
         return Finding(RISKY, f"{verb} a secrets file: {shown}", touches="your credentials",
                        undo=UNDO_PARTIAL, worst="leaked or broken credentials")
     if not ctx.inside(path):
@@ -254,27 +311,31 @@ def tokenize(cmd: str):
     lex = shlex.shlex(cmd.replace("\n", " ; "), posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     tokens = list(lex)
-    segments, cur, piped_into, redirects = [], [], False, []
+    segments, cur, piped_into, redirects, inputs = [], [], False, [], []
     i = 0
     while i < len(tokens):
         t = tokens[i]
         if t in _SEPARATORS:
-            if cur or redirects:
-                segments.append({"argv": cur, "piped_into": piped_into, "redirects": redirects})
+            if cur or redirects or inputs:
+                segments.append({"argv": cur, "piped_into": piped_into, "redirects": redirects, "inputs": inputs})
             piped_into = t in ("|", "|&")
-            cur, redirects = [], []
+            cur, redirects, inputs = [], [], []
         elif t in _REDIRECT_OUT:
             if i + 1 < len(tokens):
                 redirects.append(tokens[i + 1])
                 i += 1
-        elif t in (">&", "<", "<<", "<<<", "(", ")", "<&"):
-            if t in (">&", "<", "<<<", "<&") and i + 1 < len(tokens):
+        elif t == "<":
+            if i + 1 < len(tokens):
+                inputs.append(tokens[i + 1])
+                i += 1
+        elif t in (">&", "<<", "<<<", "(", ")", "<&", "<<-"):
+            if t in (">&", "<<", "<<<", "<&", "<<-") and i + 1 < len(tokens):
                 i += 1  # skip the operand
         else:
             cur.append(t)
         i += 1
-    if cur or redirects:
-        segments.append({"argv": cur, "piped_into": piped_into, "redirects": redirects})
+    if cur or redirects or inputs:
+        segments.append({"argv": cur, "piped_into": piped_into, "redirects": redirects, "inputs": inputs})
     return segments
 
 
@@ -282,7 +343,13 @@ def classify_bash(cmd: str, ctx: Context, depth: int = 0) -> list:
     cmd = (cmd or "").strip()
     if not cmd:
         return [Finding(UNKNOWN, "empty command")]
+    if len(cmd) > MAX_COMMAND_CHARS:
+        return [Finding(UNKNOWN, f"command is too long to check ({len(cmd):,} characters)")]
     findings = []
+    if re.search(r"[<>]\(", cmd):
+        findings.append(Finding(UNKNOWN, "uses process substitution <(...) / >(...), which can run anything"))
+    if re.search(r"\$[A-Za-z_{'\"@*#?!$0-9]", cmd):
+        findings.append(Finding(UNKNOWN, "uses a variable or $'...' quoting, so the real paths can't be checked"))
     if "$(" in cmd or "`" in cmd:
         findings.append(Finding(UNKNOWN, "contains a hidden sub-command ($(...) or backticks)"))
     try:
@@ -303,6 +370,9 @@ def _classify_segments(segments, ctx: Context, depth: int, findings: list) -> li
             if target in ("/dev/null", "/dev/stdout", "/dev/stderr") or target.isdigit():
                 continue
             findings.append(classify_write(target, ctx, verb="Writes to"))
+        for src in seg.get("inputs", []):
+            if secret_hits([src], ctx):
+                findings.append(classify_read(src, ctx))
         if not seg["argv"]:
             continue
         argv = _unwrap(seg["argv"])
@@ -348,10 +418,28 @@ def _unwrap(argv):
     return argv
 
 
+_HOOK_SKIP_VARS = {"IDRT_SKIP", "HUSKY", "SKIP", "LEFTHOOK", "PRE_COMMIT", "GIT_HOOKS"}
+_ENV_DUMP = _risky("Prints all your environment variables", touches="API keys and tokens in your environment",
+                   undo="no, once printed they're in the AI's context",
+                   worst="secrets get sent to your model provider and may end up in logs or code")
+
+
 def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
-    argv = _unwrap(argv)
+    assigned = {a.split("=", 1)[0] for a in argv if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", a)}
+    raw0 = os.path.basename(argv[0]) if argv else ""
+    unwrapped = _unwrap(argv)
+    if raw0 in ("env", "printenv") and not unwrapped:
+        return [_ENV_DUMP]
+    if raw0 in ("printenv",) or (raw0 in ("set", "declare", "typeset", "export", "compgen")
+                                 and (len(argv) == 1 or any(a in ("-p", "-x", "-v") for a in argv[1:]))):
+        return [_ENV_DUMP]
+    argv = unwrapped
     if not argv:
         return [Finding(SAFE, "sets an environment variable", undo=UNDO_READONLY)]
+    if os.path.basename(argv[0]) == "git" and argv[1:2] == ["commit"] and assigned & _HOOK_SKIP_VARS:
+        return [_risky(f"Commits with the commit checks switched off ({', '.join(sorted(assigned & _HOOK_SKIP_VARS))})",
+                       touches="your commit hooks, including i-didnt-read-that's commit check",
+                       undo="partly, the commit can be reverted", worst="unreviewed code goes in with no checks")]
     name = os.path.basename(argv[0])
     args = argv[1:]
     text = _cmdtext(argv)
@@ -400,11 +488,14 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
     if name == "awk":
         if "system(" in " ".join(args):
             return [Finding(UNKNOWN, "awk script that runs shell commands")]
+        secret = secret_hits([a for a in args[1:] if not a.startswith("-")], ctx)
+        if secret:
+            return [classify_read(secret[0], ctx)]
         return [Finding(SAFE, "Processes text with awk", undo=UNDO_READONLY)]
 
     if name in _READONLY_CMDS:
         files = [a for a in args if not a.startswith("-")]
-        secret = [f for f in files if sensitive_path(f)]
+        secret = secret_hits(files, ctx)
         if secret:
             return [classify_read(secret[0], ctx)]
         return [Finding(SAFE, f"Read-only: `{name}`", undo=UNDO_READONLY)]
@@ -415,6 +506,10 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
 
     if name in ("cp", "mv", "ln"):
         paths = [a for a in args if not a.startswith("-")]
+        leaked = secret_hits(paths[:-1], ctx) if len(paths) > 1 else []
+        if leaked:
+            return [_risky(f"Copies a secrets file somewhere else: `{text}`", touches="your credentials",
+                           undo=UNDO_PARTIAL, worst="the secret ends up in a public folder, a commit or a log")]
         if paths:
             dest = paths[-1]
             f = classify_write(dest, ctx, verb="Copies/moves into" if name != "ln" else "Links")
@@ -423,7 +518,7 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
             return [f]
 
     if name == "git":
-        return [_classify_git(args, text)]
+        return [_classify_git(args, text, ctx)]
 
     if name in _DEV_TOOLS:
         return [Finding(ROUTINE, f"Runs a local dev tool: `{text}`", touches="this repo",
@@ -522,10 +617,31 @@ def _classify_runner(name, args, ctx: Context, text) -> Finding:
                   worst="runs third-party code you haven't reviewed (or a typo-squatted name)")
 
 
-def _classify_git(args, text) -> Finding:
+_GIT_SIDE_EFFECT_FLAG = re.compile(r"^(--output|-o$|-O|--open-files-in-pager|--ext-diff|--exec|--textconv|"
+                                   r"--upload-pack|--receive-pack|--config)")
+
+
+def _classify_git(args, text, ctx: "Context | None" = None) -> Finding:
     sub = args[0] if args else ""
     rest = args[1:]
     flags = " ".join(rest)
+    if any(_GIT_SIDE_EFFECT_FLAG.match(a) for a in rest):
+        return Finding(UNKNOWN, f"`{text}` uses an option that writes files or runs a program")
+    if sub == "commit" and any(a == "--no-verify" or (a.startswith("-") and not a.startswith("--") and "n" in a[1:])
+                               for a in rest):
+        return _risky(f"Commits with the commit checks skipped (--no-verify): `{text}`",
+                      touches="your commit hooks, including i-didnt-read-that's commit check",
+                      undo="partly, the commit can be reverted", worst="unreviewed code goes in with no checks")
+    if sub == "config" and any("hookspath" in a.lower() for a in rest):
+        return _risky(f"Changes where git looks for hooks: `{text}`", touches="every commit hook in this repo",
+                      worst="silently turns off your commit checks")
+    if ctx is not None:
+        paths = [a.split(":", 1)[1] if ":" in a and not a.startswith("-") else a for a in rest]
+        leaked = secret_hits([p for p in paths if p and not p.startswith("-")], ctx)
+        if leaked:
+            return _risky(f"Shows the contents of a file that can hold secrets from git: `{text}`",
+                          touches="your credentials", undo="no, once shown they're in the AI's context",
+                          worst="secrets get sent to your model provider and may end up in logs or code")
     if sub in _GIT_SAFE or (sub == "branch" and not re.search(r"(^|\s)(-[dDmMcC]|--delete|--move)", flags)) \
             or (sub == "remote" and (not rest or rest[0] in ("-v", "show", "get-url"))) \
             or (sub == "config" and ("--get" in rest or "--list" in rest or "-l" in rest)) \
@@ -703,11 +819,11 @@ def classify_tool(tool: str, tin: dict, ctx: Context) -> Verdict:
         fs = classify_bash(cmd, ctx)
         files = []
         try:
-            for seg in tokenize(cmd):
+            for seg in (tokenize(strip_heredocs(cmd)) if len(cmd) <= MAX_COMMAND_CHARS else []):
                 files += [r for r in seg["redirects"] if not r.startswith("/dev/")]
         except ValueError:
             pass
-        return Verdict(max(f.tier for f in fs), fs, summary=cmd, files=files)
+        return Verdict(max(f.tier for f in fs), fs, summary=cmd[:2000], files=files)
     if tool in READ_TOOLS:
         p = tin.get("file_path") or tin.get("notebook_path") or ""
         f = classify_read(p, ctx)
