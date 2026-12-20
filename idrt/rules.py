@@ -365,15 +365,16 @@ def tokenize(cmd: str):
     lex = shlex.shlex(cmd.replace("\n", " ; "), posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     tokens = list(lex)
-    segments, cur, piped_into, redirects, inputs = [], [], False, [], []
+    segments, cur, piped_into, redirects, inputs, heredoc = [], [], False, [], [], False
     i = 0
     while i < len(tokens):
         t = tokens[i]
         if t in _SEPARATORS:
             if cur or redirects or inputs:
-                segments.append({"argv": cur, "piped_into": piped_into, "redirects": redirects, "inputs": inputs})
+                segments.append({"argv": cur, "piped_into": piped_into, "redirects": redirects, "inputs": inputs,
+                                 "heredoc": heredoc})
             piped_into = t in ("|", "|&")
-            cur, redirects, inputs = [], [], []
+            cur, redirects, inputs, heredoc = [], [], [], False
         elif t in _REDIRECT_OUT:
             if i + 1 < len(tokens):
                 redirects.append(tokens[i + 1])
@@ -383,13 +384,15 @@ def tokenize(cmd: str):
                 inputs.append(tokens[i + 1])
                 i += 1
         elif t in (">&", "<<", "<<<", "(", ")", "<&", "<<-"):
+            heredoc |= t in ("<<", "<<<", "<<-")  # text on stdin: for an interpreter, that's code
             if t in (">&", "<<", "<<<", "<&", "<<-") and i + 1 < len(tokens):
                 i += 1  # skip the operand
         else:
             cur.append(t)
         i += 1
     if cur or redirects or inputs:
-        segments.append({"argv": cur, "piped_into": piped_into, "redirects": redirects, "inputs": inputs})
+        segments.append({"argv": cur, "piped_into": piped_into, "redirects": redirects, "inputs": inputs,
+                         "heredoc": heredoc})
     return segments
 
 
@@ -448,6 +451,14 @@ def _classify_segments(segments, ctx: Context, depth: int, findings: list) -> li
             findings.insert(0, _risky(f"Downloads a script from the internet and runs it with `{name}`",
                                       touches="your whole machine, not just this repo", undo=UNDO_NO,
                                       worst="you run a stranger's code as yourself"))
+            prev_network = None
+            continue
+        if seg.get("heredoc") and (name in _SHELLS or name in _INTERPRETERS) and \
+                not any(not a.startswith("-") for a in argv[1:]):
+            # `python3 - <<'EOF'`: the same as `python3 -c`, the code just arrives on stdin
+            findings.append(_risky(f"Runs inline {name} code from a heredoc (`{_cmdtext(argv)} <<…`)",
+                                   touches="anything the code touches",
+                                   worst="inline code can read, delete or upload anything you can"))
             prev_network = None
             continue
         seg_findings = classify_simple(seg["argv"], ctx, seg["piped_into"], depth)
@@ -528,6 +539,10 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
         worst = "deletes more than you think (globs, wrong folder)" if recursive else "the file is gone"
         return [_risky(f"Deletes {', '.join(targets) or 'files'}" + (" (recursive/forced)" if recursive else ""),
                        touches="outside this repo" if outside else "files in this repo", undo=undo, worst=worst)]
+
+    # From PATH, or the plugin's own bin/idrt that the slash commands call; a `./idrt` in the repo could be anything.
+    if argv[0] == "idrt" or ctx.abspath(argv[0]) == _OWN_BIN:
+        return [_classify_idrt(args, text)]
 
     if name == "find":
         if any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for a in args):
@@ -737,6 +752,26 @@ def _recursive_search(name, args, ctx: Context) -> "Finding | None":
     return None
 
 
+def _grep_tool(path: str, ctx: Context) -> "Finding | None":
+    """The agent's Grep tool in content mode prints matching lines, like `rg --hidden`: it reads dotfiles and
+    skips gitignored ones. Only file names come back in the other modes, so those aren't checked."""
+    top = ctx.abspath(path) if path else (ctx.base or ctx.root)
+    if not os.path.isdir(top):
+        return None
+    committed = []  # test fixtures like tests/fixtures/server.pem: already in git, so not a reason to block
+    found = _secret_in_tree(top, ctx, hidden=True, follow=False, ignores=True, committed=committed)
+    if found is True:
+        return Finding(UNKNOWN, f"Searches a folder too big to check for secrets files: Grep in {ctx.rel(top)}")
+    if found:
+        return Finding(RISKY, f"Searches every file under {ctx.rel(top)}, including {ctx.rel(found)}",
+                       touches="your credentials or private settings",
+                       undo="no, once read, matching lines are in the AI's context",
+                       worst="secrets get sent to your model provider and may end up in logs or code")
+    if committed:
+        return Finding(UNKNOWN, f"Searches a folder holding a committed secrets-like file: {ctx.rel(committed[0])}")
+    return None
+
+
 def _git_ignored(path: str, ctx: Context) -> bool:
     if not ctx.in_git:
         return False
@@ -747,9 +782,10 @@ def _git_ignored(path: str, ctx: Context) -> bool:
         return False
 
 
-def _secret_in_tree(top: str, ctx: Context, hidden: bool, follow: bool, ignores: bool):
+def _secret_in_tree(top: str, ctx: Context, hidden: bool, follow: bool, ignores: bool, committed=None):
     """First secrets file under `top` the search would read, True if there are too many files to check, None if
-    it's clean. `follow`: the search follows symlinks; `ignores`: it skips gitignored files."""
+    it's clean. `follow`: the search follows symlinks; `ignores`: it skips gitignored files. With a `committed`
+    list, files git tracks are collected there instead of counting as found."""
     if home_private(top) and not ctx.inside(top):
         return top
     deadline, seen, stack = time.monotonic() + _WALK_SECONDS, 0, [top]
@@ -776,6 +812,9 @@ def _secret_in_tree(top: str, ctx: Context, hidden: bool, follow: bool, ignores:
                 continue
             if (sensitive_path(e.path) or (link and secret_hits([e.path], ctx))) and \
                     not (ignores and _git_ignored(e.path, ctx)):
+                if committed is not None and not link and ctx.tracked(e.path):
+                    committed.append(e.path)
+                    continue
                 return e.path
     return None
 
@@ -955,6 +994,21 @@ def _classify_py_pm(name, args, text) -> list:
     return [Finding(UNKNOWN, f"`{text}`")]
 
 
+_OWN_CLI = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cli.py"))
+_OWN_BIN = os.path.realpath(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "idrt"))
+
+
+def _classify_idrt(args, text) -> Finding:
+    """This tool's own CLI, which the plugin's slash commands run."""
+    sub = args[0] if args else ""
+    if sub in ("", "-h", "--help", "help", "stats", "debt"):
+        return Finding(SAFE, f"Reads i-didnt-read-that's log: `{text}`", undo=UNDO_READONLY)
+    if sub == "review":
+        return Finding(ROUTINE, f"Marks files as reviewed: `{text}`", touches="i-didnt-read-that's log only",
+                       undo="partly, edit the file again to put it back on the list")
+    return Finding(UNKNOWN, f"`{text}`")  # check prompts on the terminal; install-git-hook edits .git/hooks
+
+
 def _classify_interpreter(name, args, ctx, piped_into, text) -> list:
     inline_flag = {"-c", "-e", "--eval", "-p", "--print"}
     if args and args[0] in inline_flag:
@@ -974,8 +1028,10 @@ def _classify_interpreter(name, args, ctx, piped_into, text) -> list:
             return _classify_py_pm("pip", args[2:], text)
         if mod in ("py_compile", "compileall", "json.tool", "black", "ruff", "mypy", "flake8", "pylint"):
             return [Finding(ROUTINE, f"Checks/formats code: `{text}`", undo=UNDO_GIT)]
-        return [Finding(UNKNOWN, f"`{text}`")]
+        return [Finding(UNKNOWN, f"`{text}`")]  # not idrt.cli either: -m looks in the current folder first
     script = next((a for a in args if not a.startswith("-")), None)
+    if script and args[0] == script and ctx.abspath(script) == _OWN_CLI:
+        return [_classify_idrt(args[1:], text)]
     if piped_into and not script:
         return [_risky(f"Pipes text straight into `{name}` to run it", touches="your machine",
                        worst="if that text came from the internet, you're running a stranger's code")]
@@ -991,6 +1047,25 @@ def _classify_interpreter(name, args, ctx, piped_into, text) -> list:
 
 # --------------------------------------------------------------- entry
 
+def bash_writes(cmd: str) -> list:
+    """Files a command writes, as typed: redirects (`> f`, `>> f`), `tee f`, `sed -i … f`, `perl -i … f`.
+    What `idrt debt` counts for edits made through Bash. Not exhaustive: a script can write anything."""
+    out = []
+    try:
+        segments = tokenize(strip_heredocs(cmd)) if len(cmd) <= MAX_COMMAND_CHARS else []
+    except ValueError:
+        return out
+    for seg in segments:
+        out += [r for r in seg["redirects"] if not r.startswith("/dev/") and not r.isdigit()]
+        argv = _unwrap(seg["argv"])
+        name, args = (os.path.basename(argv[0]), argv[1:]) if argv else ("", [])
+        if name in ("sed", "perl") and any(re.match(r"^-[A-Za-z]*i", a) or a.startswith("--in-place") for a in args):
+            out += [a for a in args[1:] if not a.startswith("-")][1:]  # `-pi`, `-Ei` too; skips the script
+        elif name == "tee":
+            out += [a for a in args if not a.startswith("-")]
+    return out
+
+
 READ_TOOLS = {"Read", "NotebookRead"}
 SEARCH_TOOLS = {"Glob", "Grep", "LS"}
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
@@ -1001,13 +1076,7 @@ def classify_tool(tool: str, tin: dict, ctx: Context) -> Verdict:
     if tool == "Bash":
         cmd = tin.get("command", "")
         fs = classify_bash(cmd, ctx)
-        files = []
-        try:
-            for seg in (tokenize(strip_heredocs(cmd)) if len(cmd) <= MAX_COMMAND_CHARS else []):
-                files += [r for r in seg["redirects"] if not r.startswith("/dev/")]
-        except ValueError:
-            pass
-        return Verdict(max(f.tier for f in fs), fs, summary=cmd[:2000], files=files)
+        return Verdict(max(f.tier for f in fs), fs, summary=cmd[:2000], files=bash_writes(cmd))
     if tool in READ_TOOLS:
         p = tin.get("file_path") or tin.get("notebook_path") or ""
         f = classify_read(p, ctx)
@@ -1015,6 +1084,8 @@ def classify_tool(tool: str, tin: dict, ctx: Context) -> Verdict:
     if tool in SEARCH_TOOLS:
         p = tin.get("path") or ""
         f = classify_read(p, ctx) if p else Finding(SAFE, f"Searches files ({tool})", undo=UNDO_READONLY)
+        if tool == "Grep" and f.tier == SAFE and tin.get("output_mode") == "content":
+            f = _grep_tool(p, ctx) or f
         return Verdict(f.tier, [f], summary=p or tin.get("pattern", ""))
     if tool in WRITE_TOOLS:
         p = tin.get("file_path") or tin.get("notebook_path") or ""

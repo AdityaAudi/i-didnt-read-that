@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.1.8 (team rollout audit)
+**Closed bypasses (these were auto-allowed or showed no card before):**
+- The agent's Grep tool in content mode is checked like `grep -r`: if the folder holds a secrets file that isn't
+  gitignored, it's paused. File-name-only searches are unchanged.
+- A repo's `.idrt.json` can no longer make `routine` or `tests` less strict than your own
+  `~/.config/i-didnt-read-that/config.json`. A repo you clone can't switch your prompts off.
+- Code fed to an interpreter through a heredoc (`python3 - <<'EOF'`, `node <<EOF`, `bash -s <<<…`) gets a card,
+  like `python -c`. Before, it went to the normal prompt with no card.
+
+**Teams and other machines:**
+- The plugin ships `bin/idrt`, so the slash commands work without `pipx install`, and always use the plugin's own
+  version.
+- The hook tries `python3`, then `python`, then `py -3`, for Windows installs without `python3`.
+- `/i-didnt-read-that:stats` shows this session only (`idrt stats --session ID`). Before, it showed whichever
+  session in the repo wrote last.
+- The tool's own commands (`idrt stats`, `debt`, `review`) are auto-allowed instead of prompting.
+- `idrt install-git-hook` runs the CLI by path (no `PYTHONPATH`), skips with a note instead of blocking commits if
+  Python or the package moved, refreshes an old install when re-run, and won't write into husky's generated `.husky/_`.
+
+- `idrt debt` also counts files the agent wrote through Bash: `>`/`>>` redirects, `tee`, `sed -i`, `perl -i`.
+- The hook exits non-zero on Python older than 3.8, so `hooks.json` moves on to `python` / `py -3` instead of
+  going silent.
+- The plugin's `idrt` refuses `install-git-hook` (its folder is replaced on every plugin update); use pipx for that.
+- The Grep tool check skips secrets-like files git already tracks (test fixture keys, `.env.test`): those go to the
+  normal prompt instead of blocking every search. It also starts from the agent's folder, not the repo root, and
+  relative paths in Bash commands now resolve against that folder too.
+
+**Consistency:**
+- Slash commands and the skill give exact output formats, so runs and team members get the same shape of answer.
+- The skill no longer asks before a high-impact edit and then gets paused again by the hook: it lets the hook pause once.
+- `/stats` shows file paths relative to the repo instead of cutting off long absolute paths.
+- `/stats` doesn't count its own `idrt` calls as saved prompts.
+- README: minimum Claude Code version, team setup via `.claude/settings.json`, what "hook error" means.
+
 ## 0.1.7 (Windows paths)
 - Windows: secret and high-impact path checks now understand `\` separators. Before, `.env` reads, edits to
   `.github\workflows\`, `package.json`, migrations and the rest were auto-allowed on Windows.

@@ -1,6 +1,6 @@
 """idrt: i-didnt-read-that command line.
 
-  idrt stats [--all]          what the hook did: how many calls were auto-allowed vs asked
+  idrt stats [--all | --session ID]  what the hook did: how many calls were auto-allowed vs asked
   idrt debt                   files your agent changed that you never reviewed ("comprehension debt")
   idrt review FILE...         mark files as reviewed (after you actually read them)
   idrt check                  commit check for the staged diff (what the git hook runs)
@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -26,17 +27,33 @@ def _root() -> str:
     return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else os.path.realpath(os.getcwd())
 
 
+def _own_call(c) -> bool:
+    """This tool's own commands (`/stats` running `idrt stats`): not prompts it saved you."""
+    return c.get("tool") == "Bash" and bool(_OWN_CMD.match(c.get("summary", "")))
+
+
+_PATH = r"""(?:"[^"]*|[^"\s]*)"""  # quoted (may hold spaces) or bare
+_OWN_CMD = re.compile(rf"""^(?:idrt|{_PATH}[/\\]bin[/\\]idrt"?|python3?\s+{_PATH}[/\\]idrt[/\\]cli\.py"?)\s+(?:stats|debt|review)\b""")
+
+
 def cmd_stats(argv) -> int:
-    calls = [c for c in ledger.calls(_root()) if c.get("decision") != "done"]
+    calls = [c for c in ledger.calls(_root()) if c.get("decision") != "done" and not _own_call(c)]
     if not calls:
         print("No agent activity recorded for this repo yet.")
         return 0
-    if "--all" not in argv:
+    want = argv[argv.index("--session") + 1] if "--session" in argv[:-1] else None
+    if "--all" in argv:
+        scope = "all sessions"
+    elif want:
+        calls = [c for c in calls if c.get("session") == want]
+        scope = "this session"
+        if not calls:
+            print("No agent activity recorded for this session yet. Try `idrt stats --all`.")
+            return 0
+    else:  # several sessions can share a repo, so this is whichever one wrote last
         last = calls[-1].get("session")
         calls = [c for c in calls if c.get("session") == last]
-        scope = "last session"
-    else:
-        scope = "all sessions"
+        scope = "most recent session in this repo"
     d = Counter(c.get("decision") for c in calls)
     would_prompt = sum(1 for c in calls if c.get("tool") in PROMPTING_TOOLS and c.get("decision") == "allow")
     print(f"i-didnt-read-that · {scope}")
@@ -50,7 +67,10 @@ def cmd_stats(argv) -> int:
     if risky:
         print("  recent risky asks:")
         for c in risky:
-            print(f"    · {c.get('summary', '')[:90]}")
+            s = c.get("summary", "")
+            if len(s) > 90:  # a command reads best from the start, a path from the end
+                s = s[:89] + "…" if c.get("tool") == "Bash" else "…" + s[-89:]
+            print(f"    · {s}")
     return 0
 
 
@@ -98,7 +118,8 @@ def cmd_debt(argv) -> int:
     print(f"   {'file':<50} {'agent edits':>11} {'uncommitted lines':>18}")
     for f, n, lines in rows[:25]:
         print(f"   {f:<50} {n:>11} {lines:>18}")
-    print("\n   Pay it down: read the file, then `idrt review <file>`, or explain it at commit time.")
+    print("\n   Pay it down: read the file, then `idrt review <file>` (or `/i-didnt-read-that:quiz` in Claude Code),\n"
+          "   or explain it at commit time.")
     return 0
 
 
@@ -114,10 +135,17 @@ def cmd_review(argv) -> int:
     return 0
 
 
+# Runs cli.py by path: no PYTHONPATH to get wrong, and a repo's own idrt/ folder can't stand in for it. If Python
+# or the package moved (an upgrade, a reinstall), the check is skipped with a note instead of blocking every commit.
 HOOK_SNIPPET = """# >>> i-didnt-read-that >>>
-{python} -m idrt.cli check || exit $?
+if [ -f "{python}" ] && [ -f "{cli}" ]; then
+  "{python}" "{cli}" check || exit $?
+else
+  echo "i-didnt-read-that: commit check skipped, it moved. Run: idrt install-git-hook" >&2
+fi
 # <<< i-didnt-read-that <<<
 """
+HOOK_START, HOOK_END = "# >>> i-didnt-read-that >>>\n", "# <<< i-didnt-read-that <<<"
 _SHELLS = ("sh", "bash", "zsh", "dash", "ksh")
 
 
@@ -133,6 +161,13 @@ def _is_shell_script(text: str) -> bool:
 
 
 def cmd_install_git_hook(argv) -> int:
+    if os.environ.get("IDRT_VIA_PLUGIN"):
+        # The plugin lives in a folder named after its version, which goes away on the next plugin update.
+        print("Not installed: this `idrt` comes with the Claude Code plugin, and its folder is replaced on every\n"
+              "plugin update, which would quietly turn the commit check off. Install the CLI for the git hook:\n\n"
+              "    pipx install git+https://github.com/AdityaAudi/i-didnt-read-that\n"
+              "    idrt install-git-hook")
+        return 1
     root = _root()
     git_dir = subprocess.run(["git", "-C", root, "rev-parse", "--git-path", "hooks"], capture_output=True, text=True)
     if git_dir.returncode != 0:
@@ -140,22 +175,36 @@ def cmd_install_git_hook(argv) -> int:
         return 1
     hooks = git_dir.stdout.strip()
     hooks = hooks if os.path.isabs(hooks) else os.path.join(root, hooks)
+    cli = os.path.abspath(__file__)
+    fwd = (lambda p: p.replace("\\", "/")) if os.sep == "\\" else (lambda p: p)  # Git for Windows runs hooks in sh
+    if os.path.basename(os.path.normpath(hooks)) == "_" and \
+            os.path.basename(os.path.dirname(os.path.normpath(hooks))) == ".husky":
+        print("Not changed: husky regenerates .husky/_ on every install, so the check would vanish.\n"
+              "Add this line to .husky/pre-commit instead:\n\n"
+              f'    "{fwd(sys.executable)}" "{fwd(cli)}" check')
+        return 1
     os.makedirs(hooks, exist_ok=True)
     path = os.path.join(hooks, "pre-commit")
-    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    python = f'PYTHONPATH="{pkg_parent}${{PYTHONPATH:+:$PYTHONPATH}}" "{sys.executable}"'
-    snippet = HOOK_SNIPPET.format(python=python)
+    snippet = HOOK_SNIPPET.format(python=fwd(sys.executable), cli=fwd(cli))
     existing = ""
     if os.path.exists(path):
         with open(path, encoding="utf-8", errors="replace") as fh:
             existing = fh.read()
     if "i-didnt-read-that" in existing:
+        if snippet not in existing and HOOK_START in existing and HOOK_END in existing:
+            # Installed from an older Python or plugin version: point it at this one.
+            head, rest = existing.split(HOOK_START, 1)
+            new = head + snippet + rest.split(HOOK_END, 1)[1].lstrip("\n")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(new)
+            print("✓ commit check updated in", path)
+            return 0
         print("Already installed in", path)
         return 0
     if existing and not _is_shell_script(existing):
         print(f"Not changed: {path} isn't a shell script, so adding to it would break it.\n"
               "Run this from your hook instead, or use the pre-commit framework (see README):\n\n"
-              f"    {sys.executable} -m idrt.cli check")
+              f'    "{sys.executable}" "{cli}" check')
         return 1
     if existing:
         # Insert right after the shebang, so an `exit 0` later in the hook can't skip the check.

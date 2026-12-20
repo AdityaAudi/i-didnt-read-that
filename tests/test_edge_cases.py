@@ -321,3 +321,189 @@ def test_windows_conversion_is_windows_only():
     if not rules._WINDOWS:  # on macOS/Linux `\` is a normal filename character, not a separator
         assert rules.slash(r"a\.env") == r"a\.env"
         assert not rules.sensitive_path(r"notes\.env")  # one file named `notes\.env`, not .env in notes/
+
+
+# ---------------------------------------------------------------- team rollout audit
+
+def _hook(payload, tmp_path):
+    p = subprocess.run([sys.executable, HOOK], input=json.dumps(payload), capture_output=True, text=True,
+                       env={**os.environ, "XDG_STATE_HOME": str(tmp_path / "state")})
+    return json.loads(p.stdout)["hookSpecificOutput"] if p.stdout else None
+
+
+def test_grep_tool_content_mode_checks_for_secrets(repo):
+    assert tier(repo, "Grep", pattern="KEY", output_mode="content") == RISKY  # .env isn't gitignored here
+    assert tier(repo, "Grep", pattern="KEY", output_mode="content", path=str(repo / "public")) == SAFE
+    assert tier(repo, "Grep", pattern="KEY") == SAFE  # file names only
+    (repo / ".gitignore").write_text(".env\nlinked.txt\n")
+    assert tier(repo, "Grep", pattern="KEY", output_mode="content") == SAFE  # the Grep tool skips gitignored files
+
+
+def test_grep_tool_pause_says_how_to_search_instead(repo, tmp_path):
+    out = _hook({"session_id": "s", "cwd": str(repo), "tool_name": "Grep",
+                 "tool_input": {"pattern": "KEY", "output_mode": "content"}}, tmp_path)
+    assert out["permissionDecision"] == "deny" and "narrower path" in out["permissionDecisionReason"]
+
+
+def test_repo_config_cannot_loosen_user_config(repo, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".config" / "i-didnt-read-that").mkdir(parents=True)
+    (home / ".config" / "i-didnt-read-that" / "config.json").write_text(
+        json.dumps({"routine": "passthrough", "tests": "passthrough", "big_diff_lines": 50}))
+    monkeypatch.setenv("HOME", str(home))
+    (repo / ".idrt.json").write_text(json.dumps({"routine": "allow", "tests": "safe", "big_diff_lines": 900}))
+    cfg = config.load(str(repo))
+    assert (cfg["routine"], cfg["tests"], cfg["big_diff_lines"]) == ("passthrough", "passthrough", 900)
+    (repo / ".idrt.json").write_text(json.dumps({"routine": "ask", "tests": "risky"}))
+    cfg = config.load(str(repo))
+    assert (cfg["routine"], cfg["tests"]) == ("ask", "risky")  # stricter is fine
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 - <<'EOF'\nimport os\nEOF", "node <<EOF\nx\nEOF", "bash -s <<<'rm -rf build'", "sh <<-EOF\nls\nEOF",
+])
+def test_heredoc_into_interpreter_is_risky(repo, cmd):
+    assert tier(repo, "Bash", command=cmd) == RISKY
+
+
+def test_heredoc_into_other_commands_unchanged(repo):
+    assert tier(repo, "Bash", command="cat > notes.txt <<EOF\nhi\nEOF") < RISKY
+
+
+@pytest.mark.parametrize("cmd,want", [
+    ("idrt stats", SAFE), ("idrt stats --session abc", SAFE), ("idrt debt", SAFE), ("idrt review a.py", ROUTINE),
+    ("idrt install-git-hook", UNKNOWN), ("./idrt stats", UNKNOWN), ("python3 -m idrt.cli stats", UNKNOWN),
+])
+def test_own_cli(repo, cmd, want):
+    assert tier(repo, "Bash", command=cmd) == want
+
+
+def test_own_cli_by_path_is_recognised(repo):
+    from idrt import rules
+    assert tier(repo, "Bash", command=f'python3 "{rules._OWN_CLI}" debt') == SAFE
+    (repo / "cli.py").write_text("print(1)\n")  # a different cli.py is just a project script
+    assert tier(repo, "Bash", command="python3 cli.py debt") == UNKNOWN
+
+
+def test_stats_for_one_session(repo, monkeypatch, capsys):
+    from idrt import ledger
+    monkeypatch.chdir(repo)
+    root = os.path.realpath(str(repo))
+    ledger.record_call(root, "mine", "Bash", "risky", "ask", "rm -rf build", [])
+    ledger.record_call(root, "other", "Bash", "safe", "allow", "ls", [])
+    assert cli.cmd_stats(["--session", "mine"]) == 0
+    out = capsys.readouterr().out
+    assert "this session" in out and "tool calls seen:            1" in out and "rm -rf build" in out
+    cli.cmd_stats(["--session", "nobody"])
+    assert "No agent activity recorded for this session" in capsys.readouterr().out
+    cli.cmd_stats([])
+    assert "most recent session in this repo" in capsys.readouterr().out
+
+
+def test_hook_logs_repo_relative_paths(repo, tmp_path):
+    from idrt import ledger
+    _hook({"session_id": "s", "cwd": str(repo), "tool_name": "Read", "tool_input": {"file_path": str(repo / ".env")}},
+          tmp_path)
+    assert ledger.calls(os.path.realpath(str(repo)))[-1]["summary"] == ".env"  # same state dir as the fixture
+
+
+def test_git_hook_runs_cli_by_path_and_skips_if_moved(repo, monkeypatch):
+    monkeypatch.chdir(repo)
+    assert cli.cmd_install_git_hook([]) == 0
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    text = hook.read_text()
+    assert "PYTHONPATH" not in text and os.path.abspath(cli.__file__).replace("\\", "/") in text
+    moved = text.replace(os.path.abspath(cli.__file__).replace("\\", "/"), "/gone/idrt/cli.py")
+    hook.write_text(moved)
+    if os.name != "nt":
+        p = subprocess.run(["sh", str(hook)], cwd=repo, capture_output=True, text=True)
+        assert p.returncode == 0 and "skipped" in p.stderr
+    assert cli.cmd_install_git_hook([]) == 0  # re-running points it back at this install
+    assert hook.read_text() == text
+
+
+def test_git_hook_refuses_husky_generated_folder(repo, monkeypatch):
+    monkeypatch.chdir(repo)
+    (repo / ".husky" / "_").mkdir(parents=True)
+    _git(repo, "config", "core.hooksPath", ".husky/_")
+    assert cli.cmd_install_git_hook([]) == 1
+    assert not (repo / ".husky" / "_" / "pre-commit").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the wrapper is a sh script")
+def test_plugin_bin_wrapper_runs_cli(repo):
+    wrapper = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "idrt")
+    p = subprocess.run([wrapper, "debt"], cwd=repo, capture_output=True, text=True)
+    assert p.returncode == 0 and "comprehension debt" in p.stdout.lower()
+
+
+def test_plugin_bin_path_is_recognised(repo):
+    from idrt import rules
+    assert tier(repo, "Bash", command=f'"{rules._OWN_BIN}" stats --session x') == SAFE
+    (repo / "bin").mkdir()
+    (repo / "bin" / "idrt").write_text("#!/bin/sh\n")  # the repo's own bin/idrt is just a project script
+    assert tier(repo, "Bash", command="bin/idrt stats") == UNKNOWN
+
+
+# ---------------------------------------------------------------- re-audit
+
+def test_grep_tool_ignores_committed_fixture_keys(repo):
+    (repo / ".gitignore").write_text(".env\nlinked.txt\n")
+    (repo / "tests" / "fixtures").mkdir(parents=True)
+    (repo / "tests" / "fixtures" / "server.pem").write_text("k\n")
+    _git(repo, "add", ".gitignore", "tests")
+    _git(repo, "commit", "-qm", "fixture")
+    assert tier(repo, "Grep", pattern="x", output_mode="content") == UNKNOWN  # normal prompt, not a block
+    (repo / "id_rsa").write_text("k\n")  # an untracked key next to it still counts
+    assert tier(repo, "Grep", pattern="x", output_mode="content") == RISKY
+
+
+def test_grep_tool_starts_from_the_agents_folder(repo, tmp_path):
+    (repo / ".gitignore").write_text("linked.txt\n")  # .env at the root stays visible
+    (repo / "src").mkdir()
+    (repo / "src" / "m.py").write_text("x\n")
+    payload = {"session_id": "s", "tool_name": "Grep", "tool_input": {"pattern": "x", "output_mode": "content"}}
+    assert _hook({**payload, "cwd": str(repo)}, tmp_path)["permissionDecision"] == "deny"
+    assert _hook({**payload, "cwd": str(repo / "src")}, tmp_path)["permissionDecision"] == "allow"
+
+
+@pytest.mark.parametrize("cmd,want", [
+    ("echo x > a.py", ["a.py"]), ("echo x >> log.txt 2>&1", ["log.txt"]), ("sed -i 's/a/b/' a.py b.py", ["a.py", "b.py"]),
+    ("perl -pi -e 's/a/b/' a.py", ["a.py"]), ("printf x | tee -a out.txt", ["out.txt"]), ("ls > /dev/null", []),
+    ("cat <<'EOF' > gen.py\nprint(1)\nEOF", ["gen.py"]), ("git status", []),
+])
+def test_bash_writes(cmd, want):
+    from idrt.rules import bash_writes
+    assert bash_writes(cmd) == want
+
+
+def test_bash_edits_count_as_debt(repo, tmp_path, monkeypatch):
+    monkeypatch.chdir(repo)
+    (repo / "a.py").write_text("x = 2\n")
+    _hook({"session_id": "s", "hook_event_name": "PostToolUse", "cwd": str(repo), "tool_name": "Bash",
+           "tool_input": {"command": "sed -i 's/1/2/' a.py && echo hi > /dev/null"}}, tmp_path)
+    assert [r[0] for r in cli.debt_rows(os.path.realpath(str(repo)))] == ["a.py"]
+
+
+def test_hook_exits_nonzero_on_old_python(tmp_path):
+    # hooks.json chains `python3 … || python … || py -3 …`: an old python3 must fail so the next one runs
+    src = open(HOOK).read()
+    assert "if sys.version_info < (3, 8):" in src and "sys.exit(1)" in src.split("import json")[0]
+
+
+def test_plugin_idrt_refuses_git_hook(repo, monkeypatch, capsys):
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("IDRT_VIA_PLUGIN", "1")
+    assert cli.cmd_install_git_hook([]) == 1
+    assert "pipx install" in capsys.readouterr().out
+    assert not (repo / ".git" / "hooks" / "pre-commit").exists()
+
+
+def test_stats_skips_its_own_calls(repo, monkeypatch, capsys):
+    from idrt import ledger
+    monkeypatch.chdir(repo)
+    root = os.path.realpath(str(repo))
+    ledger.record_call(root, "s", "Bash", "safe", "allow", '"/x y/bin/idrt" stats --session s', [])
+    ledger.record_call(root, "s", "Bash", "safe", "allow", "ls", [])
+    cli.cmd_stats(["--session", "s"])
+    assert "tool calls seen:            1" in capsys.readouterr().out

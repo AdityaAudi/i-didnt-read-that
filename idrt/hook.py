@@ -12,8 +12,8 @@ It fails open to the *normal prompt*, never to "allow": any error means no outpu
 """
 import sys
 
-if sys.version_info < (3, 8):  # too old to run this; leave every decision to the normal prompt
-    sys.exit(0)
+if sys.version_info < (3, 8):  # too old: fail, so hooks.json tries the next Python (`python`, then `py -3`)
+    sys.exit(1)
 
 import json  # noqa: E402
 import os  # noqa: E402
@@ -22,7 +22,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from idrt import card, config, ledger  # noqa: E402
-from idrt.rules import RISKY, ROUTINE, SAFE, TIER_NAMES, Context, classify_tool  # noqa: E402
+from idrt.rules import RISKY, ROUTINE, SAFE, TIER_NAMES, Context, bash_writes, classify_tool  # noqa: E402
 
 READ_LIKE = {"Read", "NotebookRead", "Grep", "Glob", "LS"}
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
@@ -66,14 +66,23 @@ def _main() -> int:
         tool = data.get("tool_name", "")
         tin = data.get("tool_input") or {}
         cwd = data.get("cwd") or os.getcwd()
+        ctx = Context.from_cwd(cwd)
+        if ctx.inside(cwd):  # relative paths in a command resolve against where the agent's shell is
+            ctx.base = os.path.realpath(cwd)
         if data.get("hook_event_name") == "PostToolUse":
             # The edit really happened (you approved it, or it was auto-allowed): this is what `idrt debt` counts.
+            if tool == "Bash":
+                cmd = tin.get("command") or ""
+                paths = [ctx.abspath(p) for p in bash_writes(cmd)]
+                paths = [p for p in paths if ctx.inside(p) and os.path.isfile(p)]
+                if paths:
+                    ledger.record_call(ctx.root, data.get("session_id", ""), tool, "-", "done", cmd, paths)
+                return 0
             path = tin.get("file_path") or tin.get("notebook_path")
             if path:
-                ctx = Context.from_cwd(cwd)
-                ledger.record_call(ctx.root, data.get("session_id", ""), tool, "-", "done", path, [path])
+                shown = ledger.rel_path(ctx.root, path) if ctx.inside(path) else path
+                ledger.record_call(ctx.root, data.get("session_id", ""), tool, "-", "done", shown, [path])
             return 0
-        ctx = Context.from_cwd(cwd)
         cfg = config.load(ctx.root)
         ctx.tests_tier = config.tests_tier(cfg)
         verdict = classify_tool(tool, tin, ctx)
@@ -83,7 +92,12 @@ def _main() -> int:
 
     session = data.get("session_id", "")
     reason = card.render(verdict) if decision == "ask" else card.one_liner(verdict)
-    if decision == "ask" and tool in READ_LIKE:
+    if decision == "ask" and tool == "Grep" and not os.path.isfile(ctx.abspath(tin.get("path") or ".")):
+        reason += ("\n\nBlocked by i-didnt-read-that. This search would print lines from a secrets file. Search a "
+                   "narrower path, or use output_mode \"files_with_matches\". If you need the matching lines, tell "
+                   "the user in one plain sentence why, and use `grep -r` in Bash so they approve it with a card.")
+        decision = "deny"
+    elif decision == "ask" and tool in READ_LIKE:
         # Claude Code's Read dialog doesn't display a hook's reason, so an "ask" there is a bare prompt.
         # Block instead and make the agent explain in chat; a deliberate `cat` goes through the Bash
         # dialog, which does show the card.
@@ -100,8 +114,10 @@ def _main() -> int:
         decision = "deny"
 
     try:
-        ledger.record_call(ctx.root, session, tool, TIER_NAMES[verdict.tier], decision, verdict.summary,
-                           verdict.files)
+        summary = verdict.summary
+        if tool != "Bash" and summary and os.path.isabs(summary) and ctx.inside(summary):
+            summary = ledger.rel_path(ctx.root, summary)  # `/stats` shows 90 chars: keep the part that matters
+        ledger.record_call(ctx.root, session, tool, TIER_NAMES[verdict.tier], decision, summary, verdict.files)
     except Exception:
         pass
 

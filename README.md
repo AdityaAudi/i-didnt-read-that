@@ -52,6 +52,23 @@ In my testing these fired with Claude Code's **auto mode** on, too: it skips the
 /plugin install i-didnt-read-that@i-didnt-read-that
 ```
 
+Needs Claude Code 2.1.311 or newer (the slash commands use `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_SESSION_ID}`; older versions are untested) and Python 3.9+.
+
+### For a team
+
+Commit this as `.claude/settings.json` in a repo. Everyone who opens it in Claude Code and trusts the folder is offered the plugin:
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "i-didnt-read-that": { "source": { "source": "github", "repo": "AdityaAudi/i-didnt-read-that" } }
+  },
+  "enabledPlugins": { "i-didnt-read-that@i-didnt-read-that": true }
+}
+```
+
+Updates come from this repo's `main` branch. Each developer's `~/.config/i-didnt-read-that/config.json` is a floor: a repo's `.idrt.json` can make prompts stricter, never looser.
+
 ### Any agent (commit check + `idrt` CLI)
 
 ```bash
@@ -59,11 +76,13 @@ pipx install git+https://github.com/AdityaAudi/i-didnt-read-that
 cd your-repo && idrt install-git-hook
 ```
 
+Use the pipx install for the git hook, not the `idrt` that comes with the Claude Code plugin: the plugin's folder is replaced on every update, so it refuses to install the hook.
+
 Or with [pre-commit](https://pre-commit.com):
 
 ```yaml
 - repo: https://github.com/AdityaAudi/i-didnt-read-that
-  rev: v0.1.7
+  rev: v0.1.8
   hooks:
     - id: idrt-check
 ```
@@ -75,12 +94,12 @@ Or with [pre-commit](https://pre-commit.com):
 | 🟢 **Safe** | `ls`, `cat`, `git status/diff/log`, `kubectl get`, `aws … list/describe`, reading normal files | auto-allowed |
 | 🟢 **Routine** | edits to git-tracked files in the repo, new files, `git add/commit`, tests, builds, linters, `npm ci`, `npx tsc`/`npx jest` when installed locally, `cd` into a folder in the repo | auto-allowed (set `"routine": "passthrough"` to keep prompting) |
 | 🟡 **Unknown** | running project scripts (`python app.py`, `bash x.sh`), `source .venv/bin/activate`, `make deploy`, `./run.sh`, `$(…)`, commands using `$VARIABLES`, MCP tools, anything not recognised | your agent's **normal** prompt, unchanged |
-| 🔴 **Risky** | `rm`, network (`curl`, `ssh`), `curl \| sh`, installing named packages, `npx` of anything not installed locally, `git push`, `reset --hard`, `clean`, `terraform apply`, `kubectl delete`, `sudo`, inline `python -c`, reading or writing `.env`/keys (including `grep -r` over a folder that holds them), reading private home folders (`~/.config`, shell history), printing env vars, `git commit --no-verify`, editing deps, CI, Docker, migrations, `CLAUDE.md`/`AGENTS.md`, untracked files, anything outside the repo | **asks you, with a card** |
+| 🔴 **Risky** | `rm`, network (`curl`, `ssh`), `curl \| sh`, installing named packages, `npx` of anything not installed locally, `git push`, `reset --hard`, `clean`, `terraform apply`, `kubectl delete`, `sudo`, inline code (`python -c`, `python3 - <<EOF`), reading or writing `.env`/keys (including `grep -r` or the Grep tool over a folder that holds them), reading private home folders (`~/.config`, shell history), printing env vars, `git commit --no-verify`, editing deps, CI, Docker, migrations, `CLAUDE.md`/`AGENTS.md`, untracked files, anything outside the repo | **asks you, with a card** |
 
 Claude Code's **Read** and **Edit** dialogs don't display a hook's explanation (only the Bash dialog does), so for those the card goes to chat instead:
 
 - **Reading a secret** (`.env`, keys) is blocked. Claude tells you why, and a deliberate `cat .env` goes through the Bash dialog with the card.
-- **A risky edit** (dependencies, CI, migrations, agent instructions, untracked files) is paused once. Claude explains in chat what it's changing and why it matters, and if you say yes, the retry gets the normal diff dialog.
+- **A risky edit** (dependencies, CI, migrations, agent instructions, untracked files) is paused once. Claude Code labels the pause "PreToolUse:Edit hook error" in the transcript: that's the card, not a crash. Claude explains in chat what it's changing and why it matters, and if you say yes, the retry gets the normal diff dialog.
 
 Rules are conservative: when unsure, it says **Unknown**, never Safe. If the hook itself errors, it falls back to your normal prompt, never to "allow".
 
@@ -106,18 +125,19 @@ Rules are conservative: when unsure, it says **Unknown**, never Safe. If the hoo
 ## CLI
 
 ```bash
-idrt stats          # last session: tool calls seen, auto-allowed, asked with a card
+idrt stats          # most recent session: tool calls seen, auto-allowed, asked with a card
+idrt stats --session ID
 idrt stats --all
-idrt debt           # files your agent changed that you haven't reviewed
+idrt debt           # files your agent changed that you haven't reviewed (edits, and `>`, `tee`, `sed -i` in Bash)
 idrt review FILE    # mark as reviewed (after you actually read it)
 idrt check          # run the commit check on the staged diff
 ```
 
-In Claude Code: `/i-didnt-read-that:quiz` (one prediction question about the latest change), `/i-didnt-read-that:debt` and `/i-didnt-read-that:stats`.
+In Claude Code: `/i-didnt-read-that:quiz` (one prediction question about the latest change), `/i-didnt-read-that:debt` and `/i-didnt-read-that:stats` (this session). The plugin brings its own `idrt` for these, so they work without `pipx install`.
 
 ## Config
 
-`.idrt.json` in your repo, or `~/.config/i-didnt-read-that/config.json`:
+`~/.config/i-didnt-read-that/config.json` for you, and `.idrt.json` in a repo for the team. The repo file wins, except that it can't make `routine` or `tests` less strict than your own file, so a repo you clone can't switch your prompts off.
 
 ```json
 {
@@ -144,8 +164,8 @@ Good models often catch the obvious traps themselves. In testing, Claude refused
 - Auto-allowing routine edits is a trade: fewer prompts now, with the review moved to commit time.
 - **Outside a git repo,** edits have no backup to undo with, so each risky edit is paused the first time.
 - Approval-time cards are **Claude Code only** for now. Other agents get the commit check.
-- **Searching the repo can surface secrets.** `grep -r`, `rg --hidden` and similar get a card when the folder holds a secrets file, and a folder too big to check (50,000+ files) goes to your normal prompt. The agent's own Grep tool isn't checked this way. Keep secrets gitignored, or out of the repo.
-- **Windows:** the test suite passes in CI (Python 3.12), but it hasn't been tried in a real Claude Code session there. The hook calls `python3`, which many Windows installs don't have (only `py`/`python`), and the commit check can't ask questions there (it only prints the card). macOS and Linux are tested on Python 3.9–3.13.
+- **Searching the repo can surface secrets.** `grep -r`, `rg --hidden` and similar get a card when the folder holds a secrets file. The agent's Grep tool is paused when it would print lines from one that isn't gitignored. A folder too big to check (50,000+ files) goes to your normal prompt. Keep secrets gitignored, or out of the repo.
+- **Windows:** the test suite passes in CI (Python 3.12), but it hasn't been tried in a real Claude Code session there. The hook tries `python3`, then `python`, then `py -3`; with none of them, every tool call shows a hook error and gets your normal prompt. The commit check can't ask questions there (it only prints the card). macOS and Linux are tested on Python 3.9–3.13.
 - The local log (`~/.local/state/i-didnt-read-that/`) keeps commands and file paths, with tokens, passwords, keys and URL credentials **redacted**, capped at the last 5,000 entries per repo. Delete it anytime.
 
 ## Measure it yourself

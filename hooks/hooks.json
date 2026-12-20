@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/idrt/hook.py\"",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/idrt/hook.py\" 2>/dev/null || python \"${CLAUDE_PLUGIN_ROOT}/idrt/hook.py\" 2>/dev/null || py -3 \"${CLAUDE_PLUGIN_ROOT}/idrt/hook.py\"",
             "timeout": 10
           }
         ]
@@ -14,11 +14,11 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/idrt/hook.py\"",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/idrt/hook.py\" 2>/dev/null || python \"${CLAUDE_PLUGIN_ROOT}/idrt/hook.py\" 2>/dev/null || py -3 \"${CLAUDE_PLUGIN_ROOT}/idrt/hook.py\"",
             "timeout": 10
           }
         ]

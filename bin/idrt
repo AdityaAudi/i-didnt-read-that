@@ -1,0 +1,11 @@
+#!/bin/sh
+# The idrt command for plugin installs: Claude Code puts a plugin's bin/ on the Bash tool's PATH,
+# so the slash commands work without `pipx install`. Tries python3, then python, then the Windows `py` launcher.
+cli="$(dirname "$0")/../idrt/cli.py"
+for py in python3 python py; do
+    if "$py" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then
+        IDRT_VIA_PLUGIN=1 exec "$py" "$cli" "$@"
+    fi
+done
+echo "idrt: needs Python 3.9 or newer on PATH (python3, python or py)" >&2
+exit 127

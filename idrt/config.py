@@ -1,4 +1,5 @@
-"""Settings. Looked up in <repo>/.idrt.json, then ~/.config/i-didnt-read-that/config.json.
+"""Settings. Looked up in ~/.config/i-didnt-read-that/config.json, then <repo>/.idrt.json.
+The repo file wins, except that it can't make "routine" or "tests" less strict than your own file.
 
 {
   "routine": "allow",          // allow | passthrough | ask    (edits inside the repo git can undo, local git ops)
@@ -27,22 +28,28 @@ DEFAULTS = {
 }
 
 _TIERS = {"safe": SAFE, "routine": ROUTINE, "passthrough": UNKNOWN, "risky": RISKY}
+# Settings that decide what runs without a prompt, least strict first. A repo's .idrt.json can make these
+# stricter than your own config but never looser: a repo you just cloned shouldn't switch your prompts off.
+_STRICTNESS = {"routine": ["allow", "passthrough", "ask"], "tests": ["safe", "routine", "passthrough", "risky"]}
+
+
+def _read(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if k in DEFAULTS} if isinstance(data, dict) else {}
 
 
 def load(root: str | None = None) -> dict:
-    cfg = dict(DEFAULTS)
-    paths = [os.path.expanduser("~/.config/i-didnt-read-that/config.json")]
-    if root:
-        paths.append(os.path.join(root, ".idrt.json"))
-    for p in paths:  # later files win
-        try:
-            with open(p, encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                cfg.update({k: v for k, v in data.items() if k in DEFAULTS})
-        except (OSError, ValueError):
-            continue
-    return _validate(cfg)
+    user = _read(os.path.expanduser("~/.config/i-didnt-read-that/config.json"))
+    repo = _read(os.path.join(root, ".idrt.json")) if root else {}
+    cfg = _validate({**DEFAULTS, **user, **repo})  # repo wins for the commit-check settings
+    floor = _validate({**DEFAULTS, **user})
+    for k, order in _STRICTNESS.items():
+        cfg[k] = max(cfg[k], floor[k], key=order.index)
+    return cfg
 
 
 def _validate(cfg: dict) -> dict:
