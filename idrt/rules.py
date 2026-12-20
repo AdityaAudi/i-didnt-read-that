@@ -28,6 +28,14 @@ _BRACE_LIMIT = 256          # brace-expansion results checked; past this, assume
 _WALK_LIMIT = 50_000        # files looked at before a recursive search counts as "too big to check"
 _WALK_SECONDS = 2.0
 TIER_NAMES = {SAFE: "safe", ROUTINE: "routine", UNKNOWN: "unknown", RISKY: "risky"}
+_WINDOWS = os.sep == "\\"
+
+
+def slash(p: str) -> str:
+    """Path with `/` separators, so one set of patterns matches on Windows too (where `\\` separates).
+    Elsewhere `\\` is an ordinary filename character and is left alone."""
+    return p.replace("\\", "/") if _WINDOWS else p
+
 
 UNDO_READONLY = "nothing to undo (read-only)"
 UNDO_GIT = "yes, git can restore it"
@@ -122,7 +130,7 @@ class Context:
             except (OSError, subprocess.SubprocessError):
                 names = []
             for n in filter(None, names):
-                a = os.path.join(self.root, n)
+                a = os.path.normpath(os.path.join(self.root, n))  # git prints `/`; Windows paths use `\\`
                 while a != self.root and a not in self._tracked_set:
                     self._tracked_set.add(a)
                     a = os.path.dirname(a)
@@ -167,12 +175,12 @@ _HIGH_IMPACT = [
 def sensitive_path(p: str) -> bool:
     if _ENV_TEMPLATE.search(p):
         return False
-    exp = os.path.expanduser(p)
+    exp = slash(os.path.expanduser(p))
     if _SENSITIVE_NAME.search(exp):
         return True
     for d in _SENSITIVE_DIRS:
-        d = os.path.expanduser(d)
-        if exp == d or exp.startswith(d + os.sep):
+        d = slash(os.path.expanduser(d))
+        if exp == d or exp.startswith(d + "/"):
             return True
     return False
 
@@ -198,7 +206,7 @@ def home_private(p: str) -> bool:
     a = os.path.realpath(os.path.expanduser(p))
     if not a.startswith(home + os.sep):
         return False
-    return bool(_HOME_PRIVATE.match(os.path.relpath(a, home)))
+    return bool(_HOME_PRIVATE.match(slash(os.path.relpath(a, home))))
 
 
 def secret_hits(paths, ctx: "Context") -> list:
@@ -212,7 +220,7 @@ def secret_hits(paths, ctx: "Context") -> list:
         a = ctx.abspath(c)
         if sensitive_path(a):
             return True
-        return a.startswith(home + os.sep) and bool(_HOME_PRIVATE.match(os.path.relpath(a, home))) and \
+        return a.startswith(home + os.sep) and bool(_HOME_PRIVATE.match(slash(os.path.relpath(a, home)))) and \
             os.path.commonpath([a, ctx.root]) != ctx.root
 
     hits, seen = [], set()
@@ -242,6 +250,7 @@ def _glob_has_secret(word: str, ctx: "Context", secret) -> bool:
 
 
 def high_impact_reason(rel_path: str) -> str | None:
+    rel_path = slash(rel_path)
     for pat, why in _HIGH_IMPACT:
         if pat.search(rel_path):
             return why

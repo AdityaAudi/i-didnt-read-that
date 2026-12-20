@@ -108,7 +108,7 @@ def cmd_review(argv) -> int:
         print("usage: idrt review FILE...")
         return 2
     root = _root()
-    rel = [os.path.relpath(os.path.realpath(f), root) for f in files]
+    rel = [ledger.rel_path(root, f) for f in files]
     ledger.record_review(root, rel, how="manual")
     print(f"✓ marked {len(rel)} file(s) as reviewed")
     return 0

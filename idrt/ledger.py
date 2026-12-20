@@ -17,8 +17,13 @@ import time
 
 try:
     import fcntl
+    msvcrt = None
 except ImportError:  # Windows
     fcntl = None
+    try:
+        import msvcrt
+    except ImportError:
+        msvcrt = None
 
 MAX_LINES = 5000
 _TRIM_AT_BYTES = 2 * 1024 * 1024
@@ -91,16 +96,26 @@ def reviews_path(root: str) -> str:
 @contextlib.contextmanager
 def _locked(path: str, exclusive: bool):
     """Appends share the lock; trimming takes it alone, so no append lands in a file that's about to be replaced.
-    Several hooks run at once when the agent makes parallel tool calls. Without fcntl (Windows) this does nothing."""
-    if fcntl is None:
+    Several hooks run at once when the agent makes parallel tool calls. Windows has no shared lock, so there
+    every append takes it alone too (each holds it for one short write)."""
+    if fcntl is not None:
+        with open(path + ".lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(lk, fcntl.LOCK_UN)
+    elif msvcrt is not None:
+        with open(path + ".lock", "a+") as lk:
+            lk.seek(0)
+            msvcrt.locking(lk.fileno(), msvcrt.LK_LOCK, 1)  # retries for ~10s, then OSError (callers handle it)
+            try:
+                yield
+            finally:
+                lk.seek(0)
+                msvcrt.locking(lk.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
         yield
-        return
-    with open(path + ".lock", "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-        try:
-            yield
-        finally:
-            fcntl.flock(lk, fcntl.LOCK_UN)
 
 
 def _trim(path: str) -> None:
@@ -165,7 +180,13 @@ def _read(path: str, tail_bytes: int | None = None) -> list:
 
 def _rel(root: str, f: str) -> str:
     p = f if os.path.isabs(f) else os.path.join(root, f)
-    return os.path.relpath(os.path.realpath(p), root)
+    return rel_path(root, p)
+
+
+def rel_path(root: str, p: str) -> str:
+    """How files are stored: relative to the repo, `/`-separated on every OS (so Windows matches git's paths)."""
+    rel = os.path.relpath(os.path.realpath(p), root)
+    return rel.replace(os.sep, "/") if os.sep != "/" else rel
 
 
 def record_call(root, session, tool, tier, decision, summary, files) -> None:

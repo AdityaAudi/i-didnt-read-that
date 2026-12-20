@@ -292,3 +292,32 @@ def test_many_paths_in_one_command_stay_fast(repo):
     ctx = Context.from_cwd(str(repo))
     assert [ctx.tracked(p) for p in ["x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "a.py", "nope.py"]][-2:] == \
         [True, False]
+
+
+# ---------------------------------------------------------------- Windows paths (`\` separators)
+
+@pytest.mark.parametrize("path", [
+    r"C:\Users\me\proj\.env", r"C:\Users\me\.ssh\id_rsa", r"proj\config\secrets.yaml", r"C:\Users\me\.aws\credentials",
+    r"C:\Users\me\AppData\x\.bash_history", r"keys\server.pem",
+])
+def test_windows_secret_paths_match(path, monkeypatch):
+    from idrt import rules
+    monkeypatch.setattr(rules, "_WINDOWS", True)
+    assert rules.sensitive_path(path), path
+
+
+@pytest.mark.parametrize("path", [
+    r".github\workflows\ci.yml", r"src\migrations\0001.py", r".husky\pre-commit", r"node_modules\.bin\tsc",
+    r".venv\Scripts\activate", r"deploy\k8s\app.yaml", r"docs\CLAUDE.md", r"backend\package.json",
+])
+def test_windows_high_impact_paths_match(path, monkeypatch):
+    from idrt import rules
+    monkeypatch.setattr(rules, "_WINDOWS", True)
+    assert rules.high_impact_reason(path), path
+
+
+def test_windows_conversion_is_windows_only():
+    from idrt import rules
+    if not rules._WINDOWS:  # on macOS/Linux `\` is a normal filename character, not a separator
+        assert rules.slash(r"a\.env") == r"a\.env"
+        assert not rules.sensitive_path(r"notes\.env")  # one file named `notes\.env`, not .env in notes/

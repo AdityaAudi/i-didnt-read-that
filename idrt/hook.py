@@ -33,7 +33,7 @@ def _recently_explained(root, session, files) -> bool:
     """True if this session's agent was already paused on the same file(s) recently (so this is the retry)."""
     if not files:
         return False
-    want = {os.path.relpath(os.path.realpath(f), root) for f in files}
+    want = {ledger.rel_path(root, f) for f in files}
     now = time.time()
     for c in reversed(ledger.calls(root, tail_bytes=256 * 1024)):
         if now - c.get("ts", 0) > RETRY_WINDOW:

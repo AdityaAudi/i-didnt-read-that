@@ -1,6 +1,6 @@
 {
   "name": "i-didnt-read-that",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Stop rubber-stamping your AI agent. Auto-allows the boring stuff, asks about the dangerous stuff with a card you'll actually read, and tracks the code you approved but never understood.",
   "author": {
     "name": "Aditya Ganti"

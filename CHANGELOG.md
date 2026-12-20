@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7 (Windows paths)
+- Windows: secret and high-impact path checks now understand `\` separators. Before, `.env` reads, edits to
+  `.github\workflows\`, `package.json`, migrations and the rest were auto-allowed on Windows.
+- Windows: the ledger is locked while writing (via `msvcrt`), so parallel tool calls don't fail to record.
+- Ledger paths are stored with `/` on every OS, so `idrt debt`/`idrt review` agree with git's paths.
+
 ## 0.1.6 (load and corner-case audit)
 **Closed bypasses (these were auto-allowed before):**
 - Recursive search over a folder holding secrets: `grep -r KEY .`, `grep -rn API_KEY`, `rg --hidden`, `rg -uu`, `ag -u`, `ack`. Plain `rg` still auto-allows, since it skips hidden and gitignored files; symlinks only count when the search follows them (`grep -R`, `rg -L`). A folder too big to check goes to the normal prompt.
