@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.6 (load and corner-case audit)
+**Closed bypasses (these were auto-allowed before):**
+- Recursive search over a folder holding secrets: `grep -r KEY .`, `grep -rn API_KEY`, `rg --hidden`, `rg -uu`, `ag -u`, `ack`. Plain `rg` still auto-allows, since it skips hidden and gitignored files; symlinks only count when the search follows them (`grep -R`, `rg -L`). A folder too big to check goes to the normal prompt.
+- Globs are checked in full: a secret that was match #201 or later of `cat *` used to be missed. More than 20,000 matches counts as risky.
+- Brace lists longer than 64 items (`cat {a1,…,a300,.env}`) can no longer hide a secret.
+
+**Robustness:**
+- Commands naming thousands of files (`rm f1 … f3000`) take 0.3s instead of 20s+, which was past the 10s hook timeout.
+- Secret redaction runs in linear time. Some inputs used to take seconds to minutes.
+- Parallel tool calls no longer lose ledger records while the ledger is being trimmed (file lock; no-op on Windows).
+- `idrt debt` and `idrt stats` skip malformed ledger lines instead of crashing.
+
 ## 0.1.5 (security and robustness audit)
 **Closed bypasses (these were auto-allowed before):**
 - Process substitution (`cat x > >(bash)`, `sh <(curl …)`) now goes to the normal prompt.

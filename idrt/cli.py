@@ -37,8 +37,8 @@ def cmd_stats(argv) -> int:
         scope = "last session"
     else:
         scope = "all sessions"
-    d = Counter(c["decision"] for c in calls)
-    would_prompt = sum(1 for c in calls if c["tool"] in PROMPTING_TOOLS and c["decision"] == "allow")
+    d = Counter(c.get("decision") for c in calls)
+    would_prompt = sum(1 for c in calls if c.get("tool") in PROMPTING_TOOLS and c.get("decision") == "allow")
     print(f"i-didnt-read-that · {scope}")
     print(f"  tool calls seen:            {len(calls)}")
     print(f"  auto-allowed (safe/routine): {d.get('allow', 0)}")
@@ -46,11 +46,11 @@ def cmd_stats(argv) -> int:
     print(f"  asked you, with a card:      {d.get('ask', 0)}")
     print(f"  paused, agent had to explain: {d.get('deny', 0)}  (risky reads/edits)")
     print(f"  left to the normal prompt:   {d.get('passthrough', 0)}  (unrecognised)")
-    risky = [c for c in calls if c["decision"] in ("ask", "deny")][-5:]
+    risky = [c for c in calls if c.get("decision") in ("ask", "deny")][-5:]
     if risky:
         print("  recent risky asks:")
         for c in risky:
-            print(f"    · {c['summary'][:90]}")
+            print(f"    · {c.get('summary', '')[:90]}")
     return 0
 
 
@@ -64,7 +64,7 @@ def debt_rows(root: str):
                 e["last"] = max(e["last"], c["ts"])
     reviewed = {}
     for r in ledger.reviews(root):
-        for f in r["files"]:
+        for f in r.get("files") or []:
             reviewed[f] = max(reviewed.get(f, 0), r["ts"])
     rows = []
     for f, e in edits.items():

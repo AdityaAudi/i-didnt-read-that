@@ -8,23 +8,49 @@ is trimmed to its most recent MAX_LINES entries so it can't grow forever.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import time
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
 MAX_LINES = 5000
 _TRIM_AT_BYTES = 2 * 1024 * 1024
 REDACTED = "[REDACTED]"
 
+# Every pattern here must run in linear time: no two adjacent unbounded repeats that can match the same text.
+_SECRET_NAME = re.compile(r"(?i)pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth")
+# `NAME=` / `NAME:`. Starts only at the beginning of a name, so a long run like `a.a.a.a…` can't backtrack from every
+# position. Whether the name looks secret is checked afterwards, and only then is the value after it redacted.
+_NAME_SEP = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+[ \t]*[=:][ \t]*")
+_VALUE = re.compile(r"(['\"]?)[^\s'\"]+\1")
+
+
+def _redact_assignments(text: str) -> str:
+    out, pos = [], 0
+    for m in _NAME_SEP.finditer(text):
+        if m.start() < pos or not _SECRET_NAME.search(m.group(0)):
+            continue
+        v = _VALUE.match(text, m.end())
+        if v:
+            out += [text[pos:m.end()], REDACTED]
+            pos = v.end()
+    return "".join(out) + text[pos:]
+
+
 _SECRET_PATTERNS = [
     # Authorization headers and bearer/basic tokens
-    (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic|token|digest)?\s*)[^\s'\"]+"), r"\1" + REDACTED),
+    (re.compile(r"(?i)(authorization[ \t]*:[ \t]*(?:(?:bearer|basic|token|digest)[ \t]+)?)[^\s'\"]+"),
+     r"\1" + REDACTED),
     (re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1" + REDACTED),
     # NAME=value / NAME: value where the name looks secret
-    (re.compile(r"(?i)\b([A-Z0-9_.-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|"
-                r"credential|auth)[A-Z0-9_.-]*\s*[=:]\s*)(['\"]?)[^\s'\"]+\2"), r"\1" + REDACTED),
+    (None, _redact_assignments),
     # --password=x / --password x / --token x / -p'x' style flags
     (re.compile(r"(?i)(--(?:password|passwd|token|secret|api-key|apikey|auth)(?:=|\s+))(['\"]?)[^\s'\"]+\2"),
      r"\1" + REDACTED),
@@ -39,7 +65,7 @@ _SECRET_PATTERNS = [
 
 def redact(text: str) -> str:
     for pat, repl in _SECRET_PATTERNS:
-        text = pat.sub(repl, text)
+        text = repl(text) if pat is None else pat.sub(repl, text)
     return text
 
 
@@ -62,24 +88,57 @@ def reviews_path(root: str) -> str:
     return os.path.join(state_dir(), f"{_key(root)}.reviews.jsonl")
 
 
+@contextlib.contextmanager
+def _locked(path: str, exclusive: bool):
+    """Appends share the lock; trimming takes it alone, so no append lands in a file that's about to be replaced.
+    Several hooks run at once when the agent makes parallel tool calls. Without fcntl (Windows) this does nothing."""
+    if fcntl is None:
+        yield
+        return
+    with open(path + ".lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
 def _trim(path: str) -> None:
     try:
         if os.path.getsize(path) < _TRIM_AT_BYTES:
             return
-        with open(path, encoding="utf-8") as fh:
-            lines = fh.readlines()[-MAX_LINES:]
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.writelines(lines)
-        os.replace(tmp, path)
+        with _locked(path, exclusive=True):
+            if os.path.getsize(path) < _TRIM_AT_BYTES:  # another process trimmed it while we waited
+                return
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()[-MAX_LINES:]
+            tmp = f"{path}.{os.getpid()}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.writelines(lines)
+                os.replace(tmp, path)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
     except OSError:
         pass
 
 
 def _append(path: str, rec: dict) -> None:
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    with _locked(path, exclusive=False):
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     _trim(path)
+
+
+def _valid(rec) -> bool:
+    """Skip lines that aren't records we wrote (hand edits, truncated writes), so readers can trust the fields."""
+    if not isinstance(rec, dict) or isinstance(rec.get("ts"), bool) or not isinstance(rec.get("ts"), (int, float)):
+        return False
+    files = rec.get("files", [])
+    if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
+        return False
+    return all(isinstance(rec.get(k, ""), str) for k in ("session", "tool", "tier", "decision", "summary", "how", "note"))
 
 
 def _read(path: str, tail_bytes: int | None = None) -> list:
@@ -94,9 +153,11 @@ def _read(path: str, tail_bytes: int | None = None) -> list:
                     fh.readline()  # drop the partial first line
             for raw in fh:
                 try:
-                    out.append(json.loads(raw.decode("utf-8")))
+                    rec = json.loads(raw.decode("utf-8"))
                 except (ValueError, UnicodeDecodeError):
                     continue
+                if _valid(rec):
+                    out.append(rec)
     except OSError:
         pass
     return out

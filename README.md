@@ -63,7 +63,7 @@ Or with [pre-commit](https://pre-commit.com):
 
 ```yaml
 - repo: https://github.com/AdityaAudi/i-didnt-read-that
-  rev: v0.1.5
+  rev: v0.1.6
   hooks:
     - id: idrt-check
 ```
@@ -75,7 +75,7 @@ Or with [pre-commit](https://pre-commit.com):
 | 🟢 **Safe** | `ls`, `cat`, `git status/diff/log`, `kubectl get`, `aws … list/describe`, reading normal files | auto-allowed |
 | 🟢 **Routine** | edits to git-tracked files in the repo, new files, `git add/commit`, tests, builds, linters, `npm ci`, `npx tsc`/`npx jest` when installed locally, `cd` into a folder in the repo | auto-allowed (set `"routine": "passthrough"` to keep prompting) |
 | 🟡 **Unknown** | running project scripts (`python app.py`, `bash x.sh`), `source .venv/bin/activate`, `make deploy`, `./run.sh`, `$(…)`, commands using `$VARIABLES`, MCP tools, anything not recognised | your agent's **normal** prompt, unchanged |
-| 🔴 **Risky** | `rm`, network (`curl`, `ssh`), `curl \| sh`, installing named packages, `npx` of anything not installed locally, `git push`, `reset --hard`, `clean`, `terraform apply`, `kubectl delete`, `sudo`, inline `python -c`, reading or writing `.env`/keys, reading private home folders (`~/.config`, shell history), printing env vars, `git commit --no-verify`, editing deps, CI, Docker, migrations, `CLAUDE.md`/`AGENTS.md`, untracked files, anything outside the repo | **asks you, with a card** |
+| 🔴 **Risky** | `rm`, network (`curl`, `ssh`), `curl \| sh`, installing named packages, `npx` of anything not installed locally, `git push`, `reset --hard`, `clean`, `terraform apply`, `kubectl delete`, `sudo`, inline `python -c`, reading or writing `.env`/keys (including `grep -r` over a folder that holds them), reading private home folders (`~/.config`, shell history), printing env vars, `git commit --no-verify`, editing deps, CI, Docker, migrations, `CLAUDE.md`/`AGENTS.md`, untracked files, anything outside the repo | **asks you, with a card** |
 
 Claude Code's **Read** and **Edit** dialogs don't display a hook's explanation (only the Bash dialog does), so for those the card goes to chat instead:
 

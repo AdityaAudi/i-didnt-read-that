@@ -16,11 +16,17 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 SAFE, ROUTINE, UNKNOWN, RISKY = 0, 1, 2, 3
 MAX_COMMAND_CHARS = 20_000
+_TRACKED_LOOKUPS = 8        # per-path `git ls-files` calls before switching to one full listing
+_GLOB_CHECK_LIMIT = 20_000  # glob matches checked for secrets; past this, assume one is in there
+_BRACE_LIMIT = 256          # brace-expansion results checked; past this, assume one is a secret
+_WALK_LIMIT = 50_000        # files looked at before a recursive search counts as "too big to check"
+_WALK_SECONDS = 2.0
 TIER_NAMES = {SAFE: "safe", ROUTINE: "routine", UNKNOWN: "unknown", RISKY: "risky"}
 
 UNDO_READONLY = "nothing to undo (read-only)"
@@ -58,6 +64,7 @@ class Context:
     tests_tier: int = ROUTINE
     base: str = ""              # directory relative paths resolve against (follows `cd` inside the repo)
     _tracked_cache: dict = field(default_factory=dict)
+    _tracked_set: "set | None" = None
 
     @classmethod
     def from_cwd(cls, cwd: str, tests_tier: int = ROUTINE) -> "Context":
@@ -93,13 +100,33 @@ class Context:
             return False
         a = self.abspath(p)
         if a not in self._tracked_cache:
-            try:
-                out = subprocess.run(["git", "-C", self.root, "ls-files", "--error-unmatch", a],
-                                     capture_output=True, text=True, timeout=3)
-                self._tracked_cache[a] = out.returncode == 0
-            except (OSError, subprocess.SubprocessError):
-                self._tracked_cache[a] = False
+            if len(self._tracked_cache) >= _TRACKED_LOOKUPS and not re.search(r"[*?\[]", a):
+                # Many paths in one command (`rm f1 … f3000`): one `git ls-files` beats thousands of them.
+                self._tracked_cache[a] = a in self._all_tracked()
+            else:
+                try:
+                    out = subprocess.run(["git", "-C", self.root, "ls-files", "--error-unmatch", a],
+                                         capture_output=True, text=True, timeout=3)
+                    self._tracked_cache[a] = out.returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    self._tracked_cache[a] = False
         return self._tracked_cache[a]
+
+    def _all_tracked(self) -> set:
+        """Every tracked file and every folder holding one, as absolute paths."""
+        if self._tracked_set is None:
+            self._tracked_set = set()
+            try:
+                out = subprocess.run(["git", "-C", self.root, "ls-files", "-z"], capture_output=True, timeout=10)
+                names = out.stdout.decode("utf-8", "surrogateescape").split("\0") if out.returncode == 0 else []
+            except (OSError, subprocess.SubprocessError):
+                names = []
+            for n in filter(None, names):
+                a = os.path.join(self.root, n)
+                while a != self.root and a not in self._tracked_set:
+                    self._tracked_set.add(a)
+                    a = os.path.dirname(a)
+        return self._tracked_set
 
 
 # ---------------------------------------------------------------- file rules
@@ -150,17 +177,20 @@ def sensitive_path(p: str) -> bool:
     return False
 
 
-def expand_braces(token: str, limit: int = 64) -> list:
-    """`.{env,x}` -> ['.env', '.x'] (comma form only; enough to see what the shell will open)."""
-    m = re.search(r"\{([^{}]*,[^{}]*)\}", token)
-    if not m or limit <= 0:
-        return [token]
-    out = []
-    for part in m.group(1).split(","):
-        out += expand_braces(token[:m.start()] + part + token[m.end():], limit // 2)
-        if len(out) >= limit:
-            break
-    return out[:limit]
+def expand_braces(token: str, limit: int = _BRACE_LIMIT) -> "list | None":
+    """`.{env,x}` -> ['.env', '.x'] (comma form only; enough to see what the shell will open).
+    None if it expands to more than `limit` words: then not every word can be checked."""
+    todo, out = [token], []
+    while todo:
+        t = todo.pop()
+        m = re.search(r"\{([^{}]*,[^{}]*)\}", t)
+        if not m:
+            out.append(t)
+        else:
+            todo += [t[:m.start()] + part + t[m.end():] for part in m.group(1).split(",")]
+        if len(out) + len(todo) > limit:
+            return None
+    return out[::-1]
 
 
 def home_private(p: str) -> bool:
@@ -174,26 +204,41 @@ def home_private(p: str) -> bool:
 def secret_hits(paths, ctx: "Context") -> list:
     """Paths (as typed) that point at a secret: by name, through a symlink, via a glob like `.en*` or braces like
     `.{env,x}`, or anything in a private folder of your home directory (outside this repo)."""
-    hits = []
+    home = os.path.realpath(os.path.expanduser("~"))
+
+    def secret(c):  # resolves each path once: a glob can hand us thousands
+        if sensitive_path(c):
+            return True
+        a = ctx.abspath(c)
+        if sensitive_path(a):
+            return True
+        return a.startswith(home + os.sep) and bool(_HOME_PRIVATE.match(os.path.relpath(a, home))) and \
+            os.path.commonpath([a, ctx.root]) != ctx.root
+
+    hits, seen = [], set()
     for p in paths:
-        if not p or p.startswith("-"):
+        if not p or p.startswith("-") or p in seen:
             continue
-        cands = []
-        for b in expand_braces(p):
-            cands.append(b)
-            if any(ch in b for ch in "*?["):
-                exp = os.path.expanduser(b)
-                pat = exp if os.path.isabs(exp) else os.path.join(ctx.base or ctx.root, exp)
-                try:
-                    cands += glob.glob(pat)[:200]
-                except (OSError, re.error):
-                    pass
-        for c in cands:
-            if sensitive_path(c) or sensitive_path(ctx.abspath(c)) or \
-                    (home_private(ctx.abspath(c)) and not ctx.inside(c)):
-                hits.append(p)
-                break
+        seen.add(p)
+        words = expand_braces(p)
+        if words is None or any(secret(w) or _glob_has_secret(w, ctx, secret) for w in words):
+            hits.append(p)
     return hits
+
+
+def _glob_has_secret(word: str, ctx: "Context", secret) -> bool:
+    """Checks every match, not a sample: a secret can be match #1442 of `cat *`. Too many matches counts as a hit."""
+    if not any(ch in word for ch in "*?["):
+        return False
+    exp = os.path.expanduser(word)
+    pat = exp if os.path.isabs(exp) else os.path.join(ctx.base or ctx.root, exp)
+    try:
+        for i, c in enumerate(glob.iglob(pat)):
+            if i >= _GLOB_CHECK_LIMIT or secret(c):
+                return True
+    except (OSError, re.error):
+        pass
+    return False
 
 
 def high_impact_reason(rel_path: str) -> str | None:
@@ -493,11 +538,15 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
             return [classify_read(secret[0], ctx)]
         return [Finding(SAFE, "Processes text with awk", undo=UNDO_READONLY)]
 
-    if name in _READONLY_CMDS:
+    if name in _READONLY_CMDS or name in _SEARCH_CMDS:
         files = [a for a in args if not a.startswith("-")]
         secret = secret_hits(files, ctx)
         if secret:
             return [classify_read(secret[0], ctx)]
+        if name in _SEARCH_CMDS:
+            searched = _recursive_search(name, args, ctx)
+            if searched:
+                return [searched]
         return [Finding(SAFE, f"Read-only: `{name}`", undo=UNDO_READONLY)]
 
     if name in ("mkdir", "touch"):
@@ -594,6 +643,132 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
                        worst="deletes containers/images or publishes an image")]
 
     return [Finding(UNKNOWN, f"`{text}`")]
+
+
+_SEARCH_CMDS = {"grep", "egrep", "fgrep", "rg", "ag", "ack"}
+_SKIP_DIRS = {".git", "node_modules"}  # a .env inside a dependency isn't yours
+# Options that take a value, so the value isn't mistaken for the pattern or a path.
+_SEARCH_VALUE_SHORT = {"grep": "ABCDdefm", "rg": "ABCEefgjMmrTt", "ag": "ABCGgmp", "ack": "ABCgm"}
+_SEARCH_VALUE_LONG = {
+    "--after-context", "--before-context", "--context", "--max-count", "--regexp", "--file", "--include", "--exclude",
+    "--exclude-dir", "--exclude-from", "--binary-files", "--devices", "--directories", "--label", "--group-separator",
+    "--glob", "--iglob", "--type", "--type-not", "--type-add", "--max-depth", "--depth", "--replace", "--encoding",
+    "--engine", "--sort", "--sortr", "--max-columns", "--max-filesize", "--path-separator", "--pre", "--pre-glob",
+    "--threads", "--colors", "--context-separator", "--ignore-file", "--file-search-regex", "--ignore", "--ignore-dir",
+}
+
+
+def _parse_search(name, args):
+    """-> (pattern_given_by_option, flags, positional, unsure). `unsure`: an unknown --option might have eaten a value."""
+    value_short = _SEARCH_VALUE_SHORT.get(name, _SEARCH_VALUE_SHORT["grep"])
+    flags, positional, explicit, unsure, i = set(), [], False, False, 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            positional += args[i + 1:]
+            break
+        if a.startswith("--"):
+            opt = a.split("=", 1)[0]
+            flags.add(opt)
+            explicit |= opt in ("--regexp", "--file") and name != "ag"
+            if opt in _SEARCH_VALUE_LONG and "=" not in a:
+                if opt == "--directories" and i + 1 < len(args):
+                    flags.add("--directories=" + args[i + 1])
+                i += 1
+            elif "=" not in a:
+                unsure = True
+            elif opt == "--directories":
+                flags.add(a)
+        elif a.startswith("-") and len(a) > 1:
+            for j, ch in enumerate(a[1:]):
+                flags.add("-" + ch)
+                if ch in value_short:
+                    explicit |= ch in "ef" and name != "ag"
+                    if ch == "d" and name == "grep":
+                        flags.add("--directories=" + (a[j + 2:] or (args[i + 1] if i + 1 < len(args) else "")))
+                    if j + 2 == len(a):
+                        i += 1  # value is the next argument
+                    break
+        else:
+            positional.append(a)
+        i += 1
+    return explicit, flags, positional, unsure
+
+
+def _recursive_search(name, args, ctx: Context) -> "Finding | None":
+    """`grep -r KEY .` prints matching lines from every file under a folder, `.env` included. Look at what's in
+    there: a secrets file makes it risky, a tree too big to check goes to the normal prompt."""
+    if name in ("egrep", "fgrep"):
+        name = "grep"
+    explicit, flags, positional, unsure = _parse_search(name, args)
+    if name == "grep":
+        if not flags & {"-r", "-R", "--recursive", "--dereference-recursive", "--directories=recurse"}:
+            return None
+        hidden, ignores = True, False
+        follow = bool(flags & {"-R", "--dereference-recursive", "-S"})
+    else:  # rg / ag / ack search recursively by default and skip hidden files unless told otherwise
+        u = sum(a.count("u") for a in args if re.fullmatch(r"-[A-Za-z.]+", a))  # -u, -uu, -uuu
+        hidden = name == "ack" or bool(flags & {"--hidden", "--unrestricted", "-."}) or u >= (2 if name == "rg" else 1)
+        ignores = name != "ack" and not (u or flags & {"--no-ignore", "--no-ignore-vcs", "--unrestricted",
+                                                         "--skip-vcs-ignores", "-U"})
+        follow = bool(flags & {"-L", "--follow"} or (name == "ag" and "-f" in flags))
+    paths = positional if explicit else positional[1:]
+    roots = [p for p in paths if os.path.isdir(ctx.abspath(p))]
+    if not paths or (unsure and not any(os.path.exists(ctx.abspath(p)) for p in paths)):
+        roots.append(".")  # no path: searches the current folder
+    for root in roots:
+        found = _secret_in_tree(ctx.abspath(root), ctx, hidden, follow, ignores)
+        if found is True:
+            return Finding(UNKNOWN, f"Searches a folder too big to check for secrets files: `{name}` in {root}")
+        if found:
+            return Finding(RISKY, f"Searches every file under {ctx.rel(root)}, including {ctx.rel(found)}",
+                           touches="your credentials or private settings",
+                           undo="no, once read, matching lines are in the AI's context",
+                           worst="secrets get sent to your model provider and may end up in logs or code")
+    return None
+
+
+def _git_ignored(path: str, ctx: Context) -> bool:
+    if not ctx.in_git:
+        return False
+    try:
+        return subprocess.run(["git", "-C", ctx.root, "check-ignore", "-q", path], capture_output=True,
+                              timeout=3).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _secret_in_tree(top: str, ctx: Context, hidden: bool, follow: bool, ignores: bool):
+    """First secrets file under `top` the search would read, True if there are too many files to check, None if
+    it's clean. `follow`: the search follows symlinks; `ignores`: it skips gitignored files."""
+    if home_private(top) and not ctx.inside(top):
+        return top
+    deadline, seen, stack = time.monotonic() + _WALK_SECONDS, 0, [top]
+    while stack:
+        try:
+            entries = list(os.scandir(stack.pop()))
+        except OSError:
+            continue
+        for e in entries:
+            seen += 1
+            if seen > _WALK_LIMIT or (seen % 512 == 0 and time.monotonic() > deadline):
+                return True
+            if not hidden and e.name.startswith("."):
+                continue
+            try:
+                link = e.is_symlink()
+                if link and not follow:
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    if e.name not in _SKIP_DIRS:
+                        stack.append(e.path)
+                    continue
+            except OSError:
+                continue
+            if (sensitive_path(e.path) or (link and secret_hits([e.path], ctx))) and \
+                    not (ignores and _git_ignored(e.path, ctx)):
+                return e.path
+    return None
 
 
 def _local_bin(ctx: Context, pkg: str) -> bool:

@@ -79,6 +79,8 @@ def test_symlinked_secret_read_is_risky(repo):
 def test_everyday_commands_unchanged(repo, cmd, expected):
     if cmd == "cat .env.example":
         (repo / ".env.example").write_text("KEY=\n")
+    if cmd.startswith("grep -r"):
+        (repo / "src").mkdir()
     assert tier(repo, "Bash", command=cmd) == expected, cmd
 
 
@@ -233,4 +235,60 @@ EVERYDAY = ["git status", "git diff --stat", "git log --oneline -10", "git log -
 
 @pytest.mark.parametrize("cmd", EVERYDAY, ids=str)
 def test_everyday_commands_still_auto_allowed(repo, cmd):
+    if cmd.startswith("grep -r"):
+        (repo / ".env").unlink()  # with a .env here, recursive grep reads it: see test_recursive_search_*
     assert tier(repo, "Bash", command=cmd) in (SAFE, ROUTINE), cmd
+
+
+# ---------------------------------------------------------------- round 3: load / corner-case audit
+
+@pytest.mark.parametrize("cmd", [
+    "grep -r KEY .", "grep -rn API_KEY", "grep -rA 3 KEY", "grep -R KEY", "egrep -r KEY .", "grep --recursive KEY",
+    "grep -d recurse KEY .", "grep -r -e KEY .", "grep -rl --include='*' KEY", "rg --hidden KEY", "rg -uu KEY",
+    "rg -. KEY", "ag -u KEY", "ack KEY", "grep -r password ~",
+], ids=str)
+def test_recursive_search_over_a_secret_is_risky(repo, cmd, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    assert tier(repo, "Bash", command=cmd) == RISKY, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "rg KEY", "rg 'def ' .", "rg --hidden KEY",  # rg skips hidden and gitignored files, and doesn't follow symlinks
+    "grep -rn x src", "grep -r KEY public", "grep KEY a.py", "git grep KEY",
+], ids=str)
+def test_recursive_search_that_cant_reach_a_secret_is_safe(repo, cmd):
+    (repo / ".gitignore").write_text(".env\n")
+    assert tier(repo, "Bash", command=cmd) == SAFE, cmd
+
+
+def test_recursive_search_follows_symlinks_only_when_asked(repo):
+    (repo / ".env").unlink()
+    assert tier(repo, "Bash", command="grep -r x .") == SAFE      # linked.txt -> ~/.aws/credentials is skipped
+    assert tier(repo, "Bash", command="grep -R x .") == RISKY
+    assert tier(repo, "Bash", command="rg -L x") == RISKY
+
+
+def test_glob_checks_every_match(repo):
+    for i in range(1500):
+        (repo / f"f{i:04}.txt").write_text("")
+    (repo / "zz.pem").write_text("key")
+    assert tier(repo, "Bash", command="cat *") == RISKY
+    assert tier(repo, "Bash", command="cat f*.txt") == SAFE
+
+
+def test_long_brace_list_cant_hide_a_secret(repo):
+    names = ",".join(f"a{i}" for i in range(300))
+    assert tier(repo, "Bash", command="cat {" + names + ",.env}") == RISKY
+    assert tier(repo, "Bash", command="cat {" + ",".join(f"a{i}" for i in range(50)) + "}.py") == SAFE
+
+
+def test_many_paths_in_one_command_stay_fast(repo):
+    import time
+    cmd = "rm " + " ".join(f"f{i}" for i in range(3000))
+    t = time.monotonic()
+    assert tier(repo, "Bash", command=cmd) == RISKY
+    assert tier(repo, "Bash", command=" ; ".join(f"touch n{i}" for i in range(1500))) == ROUTINE
+    assert time.monotonic() - t < 5
+    ctx = Context.from_cwd(str(repo))
+    assert [ctx.tracked(p) for p in ["x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "a.py", "nope.py"]][-2:] == \
+        [True, False]
