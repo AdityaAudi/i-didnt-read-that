@@ -22,7 +22,7 @@ Plain text, not in a code block, one line each:
 
 What changed: <behaviour, not lines; up to 3 short items separated by semicolons>
 Check this: <the single line or function most likely to be wrong, and why>
-Undo: <exact command, e.g. `git restore src/foo.py`>
+Undo: <the exact command in backticks, e.g. `git restore src/foo.py`>
 
 ## Slash commands in this plugin
 

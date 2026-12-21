@@ -355,7 +355,31 @@ def _cmdtext(argv):
     return " ".join(shlex.quote(a) for a in argv)
 
 
-_HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+def _heredoc_word(cmd: str, i: int) -> "str | None":
+    """The delimiter after the `<<` or `<<-` at cmd[i], as bash reads it: the whole word with quotes and
+    backslashes removed, so `E"OF"`, `'EOF'` and `\\EOF` all end at a line reading EOF."""
+    j = i + (3 if cmd.startswith("<<-", i) else 2)
+    while j < len(cmd) and cmd[j] in " \t":
+        j += 1
+    word, quote = [], None
+    while j < len(cmd):
+        c = cmd[j]
+        if quote:
+            if c == quote:
+                quote = None
+            else:
+                word.append(c)
+        elif c in "'\"":
+            quote = c
+        elif c == "\\" and j + 1 < len(cmd):
+            word.append(cmd[j + 1])
+            j += 1
+        elif c in " \t\n;|&<>()":
+            break
+        else:
+            word.append(c)
+        j += 1
+    return "".join(word) or None
 
 
 def strip_heredocs(cmd: str) -> str:
@@ -390,18 +414,23 @@ def strip_heredocs(cmd: str) -> str:
             out.append(" ; ")
             i += 1
             for delim in pending:  # heredoc bodies start on the next line; skip through each closing line
+                start, closed = i, False
                 while i < n:
                     j = cmd.find("\n", i)
                     line, i = cmd[i:n if j < 0 else j], n if j < 0 else j + 1
                     if line.strip() == delim:  # looser than bash, so a body never ends later than bash's
+                        closed = True
                         break
+                if not closed:  # never closed, or a delimiter misread: check the rest as commands, never hide it
+                    i = start
+                    break
             pending, word_start = [], True
             continue
         else:
             if c == "<" and cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and (i == 0 or cmd[i - 1] != "<"):
-                m = _HEREDOC.match(cmd, i)
-                if m:
-                    pending.append(m.group(2))
+                delim = _heredoc_word(cmd, i)
+                if delim:
+                    pending.append(delim)
             word_start = c in " \t;|&()<>"
         out.append(c)
         i += 1

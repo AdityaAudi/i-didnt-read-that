@@ -5,6 +5,7 @@
   idrt review FILE...         mark files as reviewed (after you actually read them)
   idrt check                  commit check for the staged diff (what the git hook runs)
   idrt install-git-hook       add the commit check to this repo's .git/hooks/pre-commit
+  idrt --version              which version this is (an old pipx install keeps running old checks)
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from idrt import check, ledger  # noqa: E402
+from idrt import __version__, check, ledger  # noqa: E402
 
 PROMPTING_TOOLS = {"Bash", "Edit", "Write", "MultiEdit", "NotebookEdit"}
 
@@ -226,6 +227,9 @@ def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__)
+        return 0
+    if argv[0] in ("-V", "--version", "version"):
+        print(f"idrt {__version__}")
         return 0
     cmd, rest = argv[0], argv[1:]
     table = {"stats": cmd_stats, "debt": cmd_debt, "review": cmd_review,

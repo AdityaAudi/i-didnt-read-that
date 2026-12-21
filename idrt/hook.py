@@ -47,11 +47,27 @@ READ_LIKE = {"Read", "NotebookRead", "Grep", "Glob", "LS"}
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 RETRY_WINDOW = 15 * 60  # seconds
 # Added to every session, so the recap doesn't depend on the model choosing to load the skill (it often doesn't for
-# small edits). Kept short: it's in context for the whole session. The skill has the full rules.
-SESSION_NOTE = ("i-didnt-read-that is active. After you change files, end your reply with exactly three plain lines, "
-                "not in a code block: \"What changed: <behaviour, not lines>\", \"Check this: <the one line most likely "
-                "to be wrong, and why>\", \"Undo: <exact command>\". If it pauses an edit, explain in one or two "
-                "sentences what you're changing and why it matters, and retry once if the user says yes.")
+# small edits). The three recap lines come from SKILL.md, so the skill and this note can't drift apart.
+RECAP_FALLBACK = ("What changed: <behaviour, not lines; up to 3 short items separated by semicolons>\n"
+                  "Check this: <the single line or function most likely to be wrong, and why>\n"
+                  "Undo: <the exact command in backticks, e.g. `git restore src/foo.py`>")
+
+
+def recap_lines() -> str:
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills", "i-didnt-read-that",
+                        "SKILL.md")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.startswith(("What changed:", "Check this:", "Undo:"))]
+    except OSError:
+        return RECAP_FALLBACK
+    return "\n".join(lines) if len(lines) == 3 else RECAP_FALLBACK
+
+
+def session_note() -> str:
+    return ("i-didnt-read-that is active. After you change files, end your reply with exactly these three plain lines, "
+            "not in a code block:\n" + recap_lines() + "\nIf it pauses an edit, explain in one or two sentences what "
+            "you're changing and why it matters, and retry once if the user says yes.")
 
 
 def _recently_explained(root, session, files) -> bool:
@@ -93,7 +109,7 @@ def _main() -> int:
         cwd = data.get("cwd") or os.getcwd()
         if data.get("hook_event_name") == "SessionStart":
             sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
-                                                                "additionalContext": SESSION_NOTE}}))
+                                                                "additionalContext": session_note()}}))
             return 0
         ctx = Context.from_cwd(cwd)
         if ctx.inside(cwd):  # relative paths in a command resolve against where the agent's shell is

@@ -13,7 +13,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 
-from . import config, ledger
+from . import __version__, config, ledger
 from .rules import high_impact_reason, sensitive_path
 
 TEST_FILE = re.compile(r"(^|/)(tests?/|__tests__/|spec/)|(_test\.(py|go|rb)|\.test\.[jt]sx?|\.spec\.[jt]sx?|"
@@ -134,7 +134,7 @@ def top_functions(files: list, n: int = 3) -> list:
 
 
 def render(rep: Report) -> str:
-    lines = [f"── i-didnt-read-that · commit check ── {len(rep.files)} file(s), {rep.total} changed line(s)"]
+    lines = [f"── i-didnt-read-that {__version__} · commit check ── {len(rep.files)} file(s), {rep.total} changed line(s)"]
     biggest = sorted(rep.files, key=lambda f: -(f.added + f.removed))[:5]
     for f in biggest:
         lines.append(f"   {f.path:<48} +{f.added} -{f.removed}")

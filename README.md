@@ -67,7 +67,7 @@ Commit this as `.claude/settings.json` in a repo. Everyone who opens it in Claud
 }
 ```
 
-Updates come from this repo's `main` branch. Each developer's `~/.config/i-didnt-read-that/config.json` is a floor: a repo's `.idrt.json` can make prompts stricter, never looser.
+Updates come from this repo's `main` branch. After `claude plugin update`, restart Claude Code: a running session keeps the hooks it started with. Each developer's `~/.config/i-didnt-read-that/config.json` is a floor: a repo's `.idrt.json` can make prompts stricter, never looser.
 
 ### Any agent (commit check + `idrt` CLI)
 
@@ -76,13 +76,15 @@ pipx install git+https://github.com/AdityaAudi/i-didnt-read-that
 cd your-repo && idrt install-git-hook
 ```
 
+To update later: `pipx upgrade i-didnt-read-that`. `idrt --version` shows what you have; the commit check prints it too.
+
 Use the pipx install for the git hook, not the `idrt` that comes with the Claude Code plugin: the plugin's folder is replaced on every update, so it refuses to install the hook.
 
 Or with [pre-commit](https://pre-commit.com):
 
 ```yaml
 - repo: https://github.com/AdityaAudi/i-didnt-read-that
-  rev: v0.1.9
+  rev: v0.1.10
   hooks:
     - id: idrt-check
 ```

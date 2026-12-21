@@ -589,6 +589,8 @@ def test_post_bash_fast_path(repo, tmp_path):
     "echo '<<EOF'\nrm -rf build\nEOF", 'echo "<<EOF"\nrm -rf build\nEOF', "# cat <<EOF\nrm -rf build\nEOF",
     "echo x # <<EOF\nrm -rf build\nEOF", "cat <<'EOF'\nfile text\nEOF\nrm -rf build", "cat <<-EOF\n\tx\n\tEOF\nrm -rf build",
     "ls \\\n&& rm -rf build", "echo 'a # b'\nrm -rf build", "cat <<<'x'\nrm -rf build",
+    "cat <<E\"OF\"\nbody\nEOF\nrm -rf build", "cat <<E'OF'\nbody\nEOF\nrm -rf build", "cat <<\"E\"OF\nbody\nEOF\nrm -rf build",
+    "cat <<\\EOF\nbody\nEOF\nrm -rf build", "cat <<E\"OF\"\nbody\nEOF\nrm -rf build\nE", "cat <<EOF\nbody\nrm -rf build",
 ])
 def test_lines_after_comments_quotes_and_heredocs_are_still_checked(repo, cmd):
     assert tier(repo, "Bash", command=cmd) == RISKY, cmd
@@ -631,3 +633,51 @@ def test_hooks_json_registers_session_start():
         hooks = json.load(fh)["hooks"]
     assert set(hooks) == {"SessionStart", "PreToolUse", "PostToolUse"}
     assert len({h["hooks"][0]["command"] for h in [*hooks["SessionStart"], *hooks["PreToolUse"], *hooks["PostToolUse"]]}) == 1
+
+
+
+# ---------------------------------------------------------------- audit 5
+
+@pytest.mark.parametrize("cmd,delim", [
+    ("<<EOF", "EOF"), ("<< 'EOF'", "EOF"), ('<<"EOF"', "EOF"), ('<<E"OF"', "EOF"), ("<<E'OF'", "EOF"),
+    ('<<"E"OF', "EOF"), ("<<\\EOF", "EOF"), ("<<-END x", "END"), ("<<EOF;", "EOF"),
+])
+def test_heredoc_delimiter_is_read_like_bash(cmd, delim):
+    from idrt.rules import _heredoc_word
+    assert _heredoc_word(cmd, 0) == delim
+
+
+def test_heredoc_bodies_are_still_text(repo):
+    assert tier(repo, "Bash", command="cat <<'EOF'\nrm -rf build\nEOF") < RISKY
+    assert tier(repo, "Bash", command="cat <<E\"OF\"\nrm -rf build\nEOF") < RISKY
+
+
+def test_session_note_uses_the_skill_recap(repo, tmp_path):
+    import importlib.util
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    spec = importlib.util.spec_from_file_location("idrt_hook", HOOK)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    with open(os.path.join(root, "skills", "i-didnt-read-that", "SKILL.md"), encoding="utf-8") as fh:
+        skill = [ln.strip() for ln in fh if ln.startswith(("What changed:", "Check this:", "Undo:"))]
+    assert len(skill) == 3 and hook.recap_lines() == "\n".join(skill) == hook.RECAP_FALLBACK
+    out = _hook({"session_id": "s", "hook_event_name": "SessionStart", "cwd": str(repo)}, tmp_path)
+    assert "\n".join(skill) in out["additionalContext"]
+
+
+def test_versions_agree():
+    import idrt
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, ".claude-plugin", "plugin.json")) as fh:
+        plugin = json.load(fh)["version"]
+    with open(os.path.join(root, "pyproject.toml")) as fh:
+        pyproject = next(ln.split('"')[1] for ln in fh if ln.startswith("version ="))
+    with open(os.path.join(root, "README.md"), encoding="utf-8") as fh:
+        readme = next(ln.split("rev: v")[1].strip() for ln in fh if "rev: v" in ln)
+    assert idrt.__version__ == plugin == pyproject == readme
+
+
+def test_cli_version(capsys):
+    import idrt
+    assert cli.main(["--version"]) == 0
+    assert capsys.readouterr().out.strip() == f"idrt {idrt.__version__}"

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.10 (audit 5)
+**Closed bypass (this was auto-allowed before):**
+- A heredoc delimiter with quotes inside it (`cat <<E"OF"`, `<<E'OF'`, `<<"E"OF`) was misread, which hid the
+  commands after the real closing line. The delimiter is now read as bash reads it, and a heredoc that never
+  closes hides nothing: the rest is checked as commands.
+
+**Fixes:**
+- The recap format has one source: the SessionStart note reads its three lines from `SKILL.md`. The Undo command
+  goes in backticks.
+- `idrt --version`, and the commit check shows its version, so an old pipx install is easy to spot. README: how to
+  upgrade with pipx. README: restart Claude Code after a plugin update; running sessions keep their old hooks.
+
 ## 0.1.9 (audits 3 and 4)
 **Closed bypasses (these were auto-allowed before):**
 - A `#` comment in a multi-line command hid every line after it (`ls # note⏎rm -rf build` was auto-allowed),
