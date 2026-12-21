@@ -681,3 +681,80 @@ def test_cli_version(capsys):
     import idrt
     assert cli.main(["--version"]) == 0
     assert capsys.readouterr().out.strip() == f"idrt {idrt.__version__}"
+
+
+# ---------------------------------------------------------------- audit 6: variables, and read-only commands that aren't
+
+@pytest.mark.parametrize("cmd", [
+    "GIT_EXTERNAL_DIFF='touch x' git diff", "GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=touch x'\" git status",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external GIT_CONFIG_VALUE_0=x git diff", "LD_PRELOAD=./evil.so ls",
+    "DYLD_INSERT_LIBRARIES=./e.dylib cat a.py", "env GIT_EXTERNAL_DIFF=x git diff", "time GIT_EXTERNAL_DIFF=x git diff",
+    "GIT_PAGER='touch x' git log", "export GIT_EXTERNAL_DIFF=x; git diff", "GIT_EXTERNAL_DIFF=x\nexport GIT_EXTERNAL_DIFF\ngit diff",
+    "rg --pre 'touch x' x .", "rg --pre=./run.sh x", "ag --pager 'touch x' foo", "sort --compress-program=./x a.py",
+    "python3 -I -c 'import os'", "python3 -u -c 1", "node --no-warnings -e 1", "bash -x -c 'ls'", "python3 -W ignore -c 1",
+])
+def test_hidden_program_runs_get_a_card(repo, cmd):
+    assert tier(repo, "Bash", command=cmd) == RISKY, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "PAGER='touch x' git log", "RIPGREP_CONFIG_PATH=./rc rg x", "LESSOPEN='|touch x %s' less a.py",
+    "PYTHONPATH=/tmp/evil python3 -m pytest", "date -s 2020-01-01", "date 010112002020", "hostname evil", "file -C -m x",
+])
+def test_unknown_variables_and_system_changes_go_to_normal_prompt(repo, cmd):
+    assert tier(repo, "Bash", command=cmd) == UNKNOWN, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "sort -o package.json a.py", "sort -opackage.json a.py", "sort --output=CLAUDE.md a.py",
+    "sort -o .github/workflows/ci.yml a.py", "uniq a.py package.json", "uniq -f 1 a.py package.json", "tree -o CLAUDE.md",
+    "less -o package.json a.py",
+])
+def test_read_only_commands_writing_high_impact_files_are_paused(repo, cmd):
+    assert tier(repo, "Bash", command=cmd) == RISKY, cmd
+
+
+@pytest.mark.parametrize("cmd,want", [
+    ("LANG=C ls", SAFE), ("NO_COLOR=1 git status", SAFE), ("GIT_PAGER=cat git log", SAFE), ("PAGER=cat git log -3", SAFE),
+    ("GIT_TERMINAL_PROMPT=0 git status", SAFE), ("PYTHONPATH=. python3 -m pytest", ROUTINE), ("echo A=1", SAFE),
+    ("date", SAFE), ("date +%Y-%m-%d", SAFE), ("date -u +%s", SAFE), ("hostname", SAFE), ("hostname -s", SAFE),
+    ("sort a.py", SAFE), ("uniq a.py", SAFE), ("rg foo .", SAFE), ("python3 -I -m pytest -q", ROUTINE),
+])
+def test_everyday_commands_stay_auto_allowed(repo, cmd, want):
+    assert tier(repo, "Bash", command=cmd) == want, cmd
+
+
+def test_sort_output_counts_as_a_write(repo):
+    from idrt.rules import bash_writes
+    assert bash_writes("sort -o sorted.txt a.py") == ["sorted.txt"]
+    assert bash_writes("uniq a.py out.txt") == ["out.txt"]
+    assert tier(repo, "Bash", command="sort -o sorted.txt a.py") == ROUTINE  # a new file in the repo
+
+
+# ---------------------------------------------------------------- audit 6 re-check
+
+@pytest.mark.parametrize("cmd", [
+    "awk 'BEGIN{system (\"touch x\")}'", "awk 'BEGIN{print \"x\" | \"sh\"}'", "awk 'BEGIN{\"touch x\" | getline}'",
+    "awk '{print > \"package.json\"}' a.py", "gawk -i inplace '{print}' package.json", "awk -f prog.awk a.py",
+    "awk -lfork 'BEGIN{}'", "rg --hostname-bin=./h.sh foo", "less '+!touch x' a.py", "more '+!touch x' a.py",
+])
+def test_awk_and_pager_tricks_are_not_auto_allowed(repo, cmd):
+    assert tier(repo, "Bash", command=cmd) >= UNKNOWN, cmd
+
+
+@pytest.mark.parametrize("cmd", ["jq -n env", "awk 'BEGIN{for(k in ENVIRON) print k, ENVIRON[k]}'"])
+def test_environment_dumps_get_a_card(repo, cmd):
+    assert tier(repo, "Bash", command=cmd) == RISKY, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "yq -i '.a=1' package.json", "yq e -i '.x=1' .github/workflows/ci.yml", "find . -fprint package.json",
+    "find . -name x -fprintf CLAUDE.md %p",
+])
+def test_in_place_and_find_writes_to_high_impact_files_are_paused(repo, cmd):
+    assert tier(repo, "Bash", command=cmd) == RISKY, cmd
+
+
+@pytest.mark.parametrize("cmd", ["awk -v n=3 'NR<=n' a.py", "jq -n '{a:1}'", "yq .a x.yaml", "less a.py", "find . -name '*.py'"])
+def test_plain_text_tools_stay_auto_allowed(repo, cmd):
+    assert tier(repo, "Bash", command=cmd) == SAFE, cmd

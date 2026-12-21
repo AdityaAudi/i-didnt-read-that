@@ -84,7 +84,7 @@ Or with [pre-commit](https://pre-commit.com):
 
 ```yaml
 - repo: https://github.com/AdityaAudi/i-didnt-read-that
-  rev: v0.1.10
+  rev: v0.1.11
   hooks:
     - id: idrt-check
 ```

@@ -567,7 +567,135 @@ _ENV_DUMP = _risky("Prints all your environment variables", touches="API keys an
                    worst="secrets get sent to your model provider and may end up in logs or code")
 
 
+_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# Variables that only change formatting, locale or logging. Any other variable set in front of a command can change
+# what it runs (GIT_EXTERNAL_DIFF, GIT_CONFIG_*, LD_PRELOAD, PAGER, RIPGREP_CONFIG_PATH, ...), so a command that would
+# be auto-allowed goes to the normal prompt instead.
+_HARMLESS_ENV = re.compile(r"^(LANG|LANGUAGE|LC_[A-Z]+|TZ|NO_COLOR|FORCE_COLOR|CLICOLOR|TERM|COLUMNS|LINES|CI|"
+                           r"PYTHONUNBUFFERED|PYTHONDONTWRITEBYTECODE|PYTHONHASHSEED|NODE_ENV|RUST_BACKTRACE|RUST_LOG)$")
+_HARMLESS_VALUES = {"GIT_PAGER": {"cat", ""}, "PAGER": {"cat", ""}, "GIT_TERMINAL_PROMPT": {"0"},
+                    "GIT_EDITOR": {"true", ":"}, "EDITOR": {"true", ":"}}
+_REPO_PATH_ENV = {"PYTHONPATH", "NODE_PATH"}  # fine when every entry is inside the repo: tests run that code anyway
+# Make git or the dynamic loader run another program: never auto-allowed, and worth a card.
+_CODE_ENV = re.compile(r"^(GIT_EXTERNAL_DIFF|GIT_CONFIG_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+|GLOBAL|SYSTEM)|GIT_SSH|"
+                       r"GIT_SSH_COMMAND|GIT_ASKPASS|GIT_EXEC_PATH|GIT_PROXY_COMMAND|GIT_PAGER|GIT_EDITOR|GIT_SEQUENCE_EDITOR|"
+                       r"LD_[A-Z_]+|DYLD_[A-Z_]+)$")
+
+
+def _prefix_vars(argv) -> dict:
+    """Variables set for this one command: `A=1 cmd`, `env A=1 cmd`, `time A=1 cmd` and the like."""
+    found, i = {}, 0
+    argv = list(argv)
+    while i < len(argv):
+        a = argv[i]
+        if _ASSIGN.match(a):
+            k, _, v = a.partition("=")
+            found[k] = v
+        elif os.path.basename(a) in ("env", "time", "nice", "nohup", "command", "builtin", "exec", "timeout") or \
+                (a.startswith("-") and i > 0):
+            pass
+        else:
+            break
+        i += 1
+    return found
+
+
+def _env_ok(name: str, value: str, ctx: Context) -> bool:
+    if _HARMLESS_ENV.match(name) or value in _HARMLESS_VALUES.get(name, ()):
+        return True
+    if name in _REPO_PATH_ENV:
+        return bool(value) and "$" not in value and all(p and ctx.inside(p) for p in value.split(os.pathsep))
+    return False
+
+
+def _opt_value(args, short, long):
+    """Value of `-o X`, `-oX`, `--output=X` or `--output X` (last one wins), else None."""
+    val = None
+    for i, a in enumerate(args):
+        nxt = args[i + 1] if i + 1 < len(args) else None
+        if long and a == long:
+            val = nxt
+        elif long and a.startswith(long + "="):
+            val = a.split("=", 1)[1]
+        elif short and a == short:
+            val = nxt
+        elif short and a.startswith(short) and not a.startswith("--") and len(a) > 2:
+            val = a[2:]
+    return val
+
+
+def _runs_a_program(name, args) -> "str | None":
+    """Allow-listed commands with an option that runs another program."""
+    opts = {"rg": ("--pre", "--hostname-bin"), "ag": ("--pager",), "sort": ("--compress-program",),
+            "less": ("--lesskey-src",)}
+    for o in opts.get(name, ()):
+        if any(a == o or a.startswith(o + "=") for a in args):
+            return o
+    if name in ("less", "more") and any(a.startswith("+") for a in args):
+        return "+command"  # `less '+!cmd'` runs a shell command when it starts
+    return None
+
+
+def _output_file(name, args) -> "str | None":
+    """Allow-listed commands that write a file: `sort -o F`, `uniq IN OUT`, `tree -o F`, `less -o F`, `yq -i … F`."""
+    if name == "yq" and any(a in ("-i", "--inplace") or re.fullmatch(r"-[A-Za-z]*i[A-Za-z]*", a) for a in args):
+        pos = [a for a in args if not a.startswith("-") and a not in ("e", "eval", "ea", "eval-all")]
+        return pos[-1] if len(pos) > 1 else "files"  # the last word is the file; the first is the expression
+    if name == "sort":
+        return _opt_value(args, "-o", "--output")
+    if name == "tree":
+        return _opt_value(args, "-o", None)
+    if name == "less":
+        return _opt_value(args, "-o", "--log-file") or _opt_value(args, "-O", "--LOG-FILE")
+    if name == "uniq":
+        pos, skip = [], False
+        for a in args:
+            if skip:
+                skip = False
+            elif a in ("-f", "-s", "-w"):
+                skip = True
+            elif not a.startswith("-") or a == "-":
+                pos.append(a)
+        return pos[1] if len(pos) > 1 and pos[1] != "-" else None
+    return None
+
+
+def _changes_system(name, args) -> bool:
+    """`date 0101…`/`date -s` set the clock, `hostname NAME` renames the machine, `file -C` writes a magic file."""
+    pos = [a for a in args if not a.startswith("-")]
+    if name == "date":
+        return any(a in ("-s", "--set") or a.startswith("--set=") for a in args) or \
+            any(not a.startswith("+") for a in pos if a not in _opt_values(args, ("-r", "-d", "-f", "-I", "-u", "-j")))
+    if name == "hostname":
+        return bool(pos)
+    if name == "file":
+        return "-C" in args or "--compile" in args
+    return False
+
+
+def _opt_values(args, opts) -> set:
+    return {args[i + 1] for i, a in enumerate(args[:-1]) if a in opts}
+
+
 def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
+    env = _prefix_vars(argv)
+    if argv and os.path.basename(argv[0]) in ("export", "declare", "typeset", "readonly", "local"):
+        env.update({a.partition("=")[0]: a.partition("=")[2] if "=" in a else "?" for a in argv[1:]
+                    if not a.startswith("-")})  # `export GIT_EXTERNAL_DIFF=…` sets it for every command after
+    loaders = sorted(k for k, v in env.items() if _CODE_ENV.match(k) and not _env_ok(k, v, ctx))
+    if loaders:
+        return [_risky(f"Sets {', '.join(loaders)}, which makes git or the system run another program: "
+                       f"`{_cmdtext(argv)[:200]}`", touches="whatever that program does",
+                       worst="a harmless-looking command runs code you never see")]
+    findings = _classify_command(argv, ctx, piped_into, depth)
+    odd = sorted(k for k, v in env.items() if not _env_ok(k, v, ctx))
+    if odd:  # e.g. `RIPGREP_CONFIG_PATH=x rg …`: can't vouch for what the variable changes
+        findings = [f if f.tier >= UNKNOWN else Finding(UNKNOWN, f"{f.what} (with {', '.join(odd)} set)")
+                    for f in findings]
+    return findings
+
+
+def _classify_command(argv, ctx: Context, piped_into: bool, depth: int) -> list:
     assigned = {a.split("=", 1)[0] for a in argv if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", a)}
     raw0 = os.path.basename(argv[0]) if argv else ""
     unwrapped = _unwrap(argv)
@@ -626,6 +754,9 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
         if any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for a in args):
             return [_risky(f"`find` that deletes or runs commands: `{text}`", touches="every matching file",
                            worst="runs on far more files than expected")]
+        written = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-fprint", "-fprint0", "-fprintf", "-fls")]
+        if written:  # GNU find writes (and empties) these files
+            return [classify_write(w, ctx, verb="Writes") for w in written]
         return [Finding(SAFE, "Searches for files", undo=UNDO_READONLY)]
 
     edit = _inplace(name, args) if name == "sed" else None
@@ -636,10 +767,29 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
                             touches="sed's `e` and `w` commands run programs and write other files")]
         return [classify_write(f, ctx, verb="Rewrites") for f in files or ["files"]]
 
-    if name == "awk":
-        if "system(" in " ".join(args):
-            return [Finding(UNKNOWN, "awk script that runs shell commands")]
-        secret = secret_hits([a for a in args[1:] if not a.startswith("-")], ctx)
+    if name in ("awk", "gawk", "mawk", "nawk"):
+        program, files, i = None, [], 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-F", "-v", "--field-separator", "--assign"):
+                i += 2
+                continue
+            if a.startswith(("-F", "-v", "--field-separator=", "--assign=")):
+                pass
+            elif a.startswith("-"):  # -f prog file, -i inplace, -l extension, -e source, --exec ...
+                return [Finding(UNKNOWN, f"awk with options this check can't vouch for: `{text}`")]
+            elif program is None:
+                program = a
+            else:
+                files.append(a)
+            i += 1
+        if program and re.search(r"\bENVIRON\b", program):
+            return [_ENV_DUMP]
+        # Pipes (`print | "sh"`, `"cmd" | getline`), system(), and `print > "file"` run commands or write files.
+        if program is None or re.search(r"\bsystem\b|\||\bgetline\b|\bprintf?\b[^;{}]*>|\bclose\b|\bfflush\b",
+                                        program):
+            return [Finding(UNKNOWN, f"awk program that runs commands or writes files: `{text}`")]
+        secret = secret_hits(files, ctx)
         if secret:
             return [classify_read(secret[0], ctx)]
         return [Finding(SAFE, "Processes text with awk", undo=UNDO_READONLY)]
@@ -647,7 +797,19 @@ def classify_simple(argv, ctx: Context, piped_into: bool, depth: int) -> list:
     if name == "xxd" and not any(a.startswith("-r") for a in args) and \
             len([a for a in args if not a.startswith("-")]) <= 1:
         name = "od"  # a hex dump; `xxd -r` or `xxd in out` writes a file
+    if name == "jq" and any(re.search(r"(^|[^A-Za-z0-9_$.])env\b|\$ENV\b|\$__prog_args", a) for a in args
+                            if not a.startswith("-")):
+        return [_ENV_DUMP]  # `jq -n env` prints every environment variable, like printenv
     if name in _READONLY_CMDS or name in _SEARCH_CMDS:
+        runs = _runs_a_program(name, args)
+        if runs:
+            return [_risky(f"`{name} {runs}` runs another program: `{text}`", touches="whatever that program does",
+                           worst="if the agent wrote that program, it runs with no prompt")]
+        out = _output_file(name, args)
+        if out:
+            return [classify_write(out, ctx, verb="Writes")]
+        if _changes_system(name, args):
+            return [Finding(UNKNOWN, f"`{text}` changes a system setting")]
         files = [a for a in args if not a.startswith("-")]
         # File details are fine for a secrets file in the repo; a private home folder's listing still isn't.
         secret = secret_hits([f for f in files if not ctx.inside(f)] if name in _METADATA_ONLY else files, ctx)
@@ -1097,6 +1259,17 @@ def _classify_idrt(args, text) -> Finding:
 
 def _classify_interpreter(name, args, ctx, piped_into, text) -> list:
     inline_flag = {"-c", "-e", "--eval", "-p", "--print"}
+    # Options in front of the code or module: `python3 -I -c …`, `node --no-warnings -e …`, `bash -x -c …`.
+    takes_value = {"-W", "-X"} if name.startswith("python") else \
+        {"-r", "--require", "--import", "--loader", "--experimental-loader"} if name in ("node", "deno", "bun") else \
+        {"-o", "-O", "--rcfile", "--init-file"} if name in _SHELLS else {"-I", "-r"}  # perl, ruby: -I dir, -r lib
+    k = 0
+    while k < len(args) and args[k].startswith("-") and args[k] not in inline_flag and args[k] not in ("-", "-m"):
+        k += 2 if args[k] in takes_value else 1
+    if k:
+        lead, args = args[:k], args[k:]
+    else:
+        lead = []
     if args and args[0] in inline_flag:
         code = args[1] if len(args) > 1 else ""
         short = (code[:120] + "…") if len(code) > 120 else code
@@ -1115,6 +1288,8 @@ def _classify_interpreter(name, args, ctx, piped_into, text) -> list:
         if mod in ("py_compile", "compileall", "json.tool", "black", "ruff", "mypy", "flake8", "pylint"):
             return [Finding(ROUTINE, f"Checks/formats code: `{text}`", undo=UNDO_GIT)]
         return [Finding(UNKNOWN, f"`{text}`")]  # not idrt.cli either: -m looks in the current folder first
+    if lead:
+        return [Finding(UNKNOWN, f"`{text}`")]  # options before a script: leave it to the normal prompt
     script = next((a for a in args if not a.startswith("-")), None)
     if script and args[0] == script and ctx.abspath(script) == _OWN_CLI:
         return [_classify_idrt(args[1:], text)]
@@ -1219,6 +1394,8 @@ def bash_writes(cmd: str) -> list:
             out += edit[0]
         elif name == "tee":
             out += [a for a in args if not a.startswith("-")]
+        elif _output_file(name, args):
+            out.append(_output_file(name, args))
     return out
 
 

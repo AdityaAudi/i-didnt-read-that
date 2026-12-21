@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.11 (audit 6 and re-check)
+**Closed bypasses (these ran a program or wrote files with no prompt before; each was confirmed by running it):**
+- Environment variables in front of a command: `GIT_EXTERNAL_DIFF=… git diff`, `GIT_CONFIG_PARAMETERS=…`/`GIT_CONFIG_COUNT=…`
+  with `git status`/`git diff`, `LD_PRELOAD`/`DYLD_*`, and the same set with `export`. These get a card; any other
+  variable that isn't plainly harmless (`LANG`, `TZ`, `NO_COLOR`, `GIT_PAGER=cat`, `PYTHONPATH` inside the repo, …)
+  sends a would-be auto-allowed command to the normal prompt.
+- `rg --pre CMD` and `rg --hostname-bin CMD` run a program; so do `ag --pager`, `sort --compress-program` and
+  `less`/`more '+!cmd'`.
+- awk: `system (…)`, pipes (`print | "sh"`, `"cmd" | getline`), `print > "file"`, `-f prog.awk`, `-i inplace` and `-l`.
+  Only plain text processing stays auto-allowed.
+- Read-only commands that write: `sort -o`, `uniq IN OUT`, `tree -o`, `less -o`, `yq -i`, and GNU `find -fprint`/`-fls`
+  are checked like any other write, so `package.json`, CI and `CLAUDE.md` targets are paused.
+
+**Fixes:**
+- Inline code after interpreter options (`python3 -I -c`, `node --no-warnings -e`, `bash -x -c`) gets its card again,
+  and `python3 -I -m pytest` counts as tests.
+- `jq -n env` and awk's `ENVIRON` print every environment variable, like `printenv`: they get a card.
+- `date -s`/`date MMDDhhmm`, `hostname NAME` and `file -C` go to the normal prompt instead of "read-only".
+
 ## 0.1.10 (audit 5)
 **Closed bypass (this was auto-allowed before):**
 - A heredoc delimiter with quotes inside it (`cat <<E"OF"`, `<<E'OF'`, `<<"E"OF`) was misread, which hid the
