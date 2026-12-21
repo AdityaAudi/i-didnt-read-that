@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.1.12 (audits 7 and 8, with re-checks)
+**Closed: edit a file, then run an auto-allowed tool that executes it (no prompt at either step before).**
+- Build and task definitions are high-impact, so editing one is paused: `Makefile`, `justfile`, `Taskfile.yml`,
+  `Rakefile`, `build.gradle`, `gradlew`, `tox.ini`, `noxfile.py`, `.cargo/config.toml`, `.yarnrc.yml`, `pip.conf`,
+  `CMakeLists.txt`, Bazel, Maven, sbt, mix, meson, mise. Confirmed live: "add a line to the build target, then run
+  make build" used to run that line with no prompt; now the edit is paused and explained first.
+- So are tool configs that are code or load plugins: `*.config.js/ts/mjs/cjs` (ESLint, Prettier, Vite, Webpack,
+  Jest, Babel, Rollup…), `.eslintrc.js`-style files, `.pylintrc`, `mypy.ini`, `.flake8`. `conftest.py` and `pytest.ini`
+  stay under the `tests` setting.
+- `make TARGET` is checked by what its recipe (and its prerequisites') actually run, like `npm run`: a recipe that
+  runs a project script goes to the normal prompt, so editing that script can't make `make build` run it unasked.
+  Confirmed live: "change scripts/gen.py, then make build" used to run the edited script with no prompt.
+  `make clean` shows the real `rm -rf …` on its card. Variables, `include`, `-C`/`-f` or an unknown target go to the
+  normal prompt.
+- Builds that run project build code (`cargo build/check`, `dotnet build`, `gradle build`, `mvn compile`) follow the
+  `tests` setting. `*.csproj`, `Directory.Build.*`, `*.props`, `*.targets`, `nuget.config` and `buildSrc/` are paused
+  when edited.
+- `python -m TOOL` goes to the normal prompt when a local `TOOL.py` or `TOOL/__init__.py` would run instead of the
+  installed tool (confirmed: a local `black.py` ran under `python3 -m black`).
+
+**Also:**
+- More secret files: `*.tfstate`, `.docker/config.json`, `.dockercfg`, `.kube/config`, `client_secret*.json`,
+  `firebase-adminsdk*.json`, `*.jks`, `*.keystore`, `.pgpass`, `.my.cnf`, `.s3cfg`, `.boto`, `.htpasswd`, `.vault-token`,
+  `.terraformrc`, `secring.gpg`, `credentials.yml.enc`.
+- `git apply` checks every file the patch touches, like a direct edit; a patch it can't read goes to the normal prompt.
+- `git config` for keys that make later git commands run a program (`core.fsmonitor`, `core.pager`, `diff.*`,
+  `alias.x '!…'`, `filter.*`, `credential.helper`, …) gets a card.
+- `git worktree add` outside the repo gets a card.
+- `scripts/release.sh`: pushes `main`, waits for every CI job, and only then tags.
+- README: builds limit, installing pipx.
+
 ## 0.1.11 (audit 6 and re-check)
 **Closed bypasses (these ran a program or wrote files with no prompt before; each was confirmed by running it):**
 - Environment variables in front of a command: `GIT_EXTERNAL_DIFF=… git diff`, `GIT_CONFIG_PARAMETERS=…`/`GIT_CONFIG_COUNT=…`

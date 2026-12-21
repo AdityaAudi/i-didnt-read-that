@@ -76,7 +76,7 @@ pipx install git+https://github.com/AdityaAudi/i-didnt-read-that
 cd your-repo && idrt install-git-hook
 ```
 
-To update later: `pipx upgrade i-didnt-read-that`. `idrt --version` shows what you have; the commit check prints it too.
+No pipx? `brew install pipx` (macOS) or `python3 -m pip install --user pipx`, then `pipx ensurepath`. To update later: `pipx upgrade i-didnt-read-that`. `idrt --version` shows what you have; the commit check prints it too.
 
 Use the pipx install for the git hook, not the `idrt` that comes with the Claude Code plugin: the plugin's folder is replaced on every update, so it refuses to install the hook.
 
@@ -84,7 +84,7 @@ Or with [pre-commit](https://pre-commit.com):
 
 ```yaml
 - repo: https://github.com/AdityaAudi/i-didnt-read-that
-  rev: v0.1.11
+  rev: v0.1.12
   hooks:
     - id: idrt-check
 ```
@@ -152,7 +152,7 @@ In Claude Code: `/i-didnt-read-that:quiz` (one prediction question about the lat
 }
 ```
 
-`routine`: `allow` | `passthrough` | `ask`. `tests`: `safe` | `routine` | `passthrough` | `risky` (tests run your project's code, including code the agent wrote).
+`routine`: `allow` | `passthrough` | `ask`. `tests`: `safe` | `routine` | `passthrough` | `risky` (tests, and builds that run build code like `cargo build`, `gradle build` or `dotnet build`, run your project's code, including code the agent wrote).
 
 ## Why not just trust the model?
 
@@ -161,7 +161,7 @@ Good models often catch the obvious traps themselves. In testing, Claude refused
 ## Honest limits
 
 - **It's a heuristic, not a sandbox.** It parses commands with rules and can be fooled by sufficiently creative shell. For real isolation, run your agent in a container or sandbox too.
-- **Running project code.** Running a script (`python app.py`, `bash build.sh`) is left to your agent's normal prompt, because the agent may have just written that file. Tests are auto-allowed by default for convenience, but they also run code the agent may have written. Set `"tests": "passthrough"` if you want a prompt for those too.
+- **Running project code.** Running a script (`python app.py`, `bash build.sh`) is left to your agent's normal prompt, because the agent may have just written that file. Tests are auto-allowed by default for convenience, but they also run code the agent may have written. Set `"tests": "passthrough"` if you want a prompt for those too. Builds that run project build code (`cargo build`, `gradle build`, `dotnet build`, `mvn compile`) follow the same `tests` setting. The files that define builds and tasks (`Makefile`, `justfile`, `build.gradle`, `*.csproj`, `tox.ini`, `.cargo/config.toml`, …) are paused when edited. `make TARGET` is checked by what its recipe runs, like `npm run`: a recipe that runs a project script goes to your normal prompt. `python -m TOOL` goes to the normal prompt if a local file of the same name would run instead.
 - **Auto-allow skips your own Claude Code "ask" rules.** Your deny rules still take precedence. If you rely on ask rules, set `"routine": "passthrough"`.
 - Auto-allowing routine edits is a trade: fewer prompts now, with the review moved to commit time.
 - **Outside a git repo,** edits have no backup to undo with, so each risky edit is paused the first time.
@@ -190,6 +190,8 @@ Rules live in `idrt/rules.py`. PRs are welcome: add the command and the tier it 
 ```bash
 python3 -m pytest -q
 ```
+
+Releasing: bump the version (a test checks all four places agree), commit, then run `scripts/release.sh`. It pushes `main`, waits for every CI job, and only then creates and pushes the tag.
 
 ## License
 

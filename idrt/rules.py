@@ -144,6 +144,9 @@ _SENSITIVE_NAME = re.compile(
     r"(^|/)(\.env(\.[\w.-]+)?|\.envrc|id_rsa|id_ed25519|id_ecdsa|id_dsa|[^/]*\.pem|[^/]*\.key|[^/]*\.p12|"
     r"[^/]*\.pfx|\.npmrc|\.pypirc|\.netrc|\.git-credentials|credentials(\.json)?|"
     r"secrets?\.(ya?ml|json|toml)|kubeconfig|service[-_]account[^/]*\.json|"
+    r"terraform\.tfstate(\.backup)?|[^/]*\.tfstate|\.docker/config\.json|\.dockercfg|\.kube/config|"
+    r"client_secret[^/]*\.json|firebase-adminsdk[^/]*\.json|[^/]*\.(jks|keystore)|\.pgpass|\.my\.cnf|\.s3cfg|\.boto|"
+    r"\.htpasswd|\.vault-token|\.terraformrc|terraform\.rc|(sec|pub)ring\.gpg|credentials\.yml\.enc|"
     r"\.[a-z_]*history|\.lesshst|environ)$", re.I)
 # Private folders in your home directory: dot-folders (tokens, histories, app configs) and macOS keychains/cookies.
 _HOME_PRIVATE = re.compile(r"^(\.[^/]+|Library/(Keychains|Cookies|Application Support|Containers|Group Containers))(/|$)")
@@ -151,6 +154,20 @@ _SENSITIVE_DIRS = ["~/.ssh", "~/.aws", "~/.kube", "~/.config/gcloud", "~/.azure"
 
 # (pattern, why it matters)
 _HIGH_IMPACT = [
+    # Build and task definitions: editing one and then running the (auto-allowed) build would run anything unasked.
+    (re.compile(r"(^|/)(Makefile|GNUmakefile|makefile|[^/]+\.mk|justfile|Justfile|\.justfile|Taskfile(\.dist)?\.ya?ml|"
+                r"Rakefile|build\.gradle(\.kts)?|settings\.gradle(\.kts)?|gradle\.properties|gradle/wrapper/[^/]+|"
+                r"gradlew(\.bat)?|tox\.ini|noxfile\.py|\.cargo/config(\.toml)?|\.yarnrc(\.yml)?|pip\.conf|"
+                r"CMakeLists\.txt|[^/]+\.cmake|BUILD(\.bazel)?|WORKSPACE(\.bazel)?|MODULE\.bazel|\.bazelrc|meson\.build|"
+                r"pom\.xml|build\.xml|build\.sbt|mix\.exs|Taskfile|\.mise\.toml|mise\.toml|\.tool-versions|"
+                r"[^/]+\.(csproj|fsproj|vbproj|props|targets)|Directory\.Build\.[^/]+|Directory\.Packages\.props|"
+                r"nuget\.config|NuGet\.Config)$|(^|/)buildSrc/"),
+     "defines commands your next build, test or task run executes"),
+    # Tool configs that are code, or name plugins to load, for linters/formatters/bundlers that are auto-allowed.
+    # (conftest.py and pytest.ini are left to the "tests" setting, like the tests themselves.)
+    (re.compile(r"(^|/)([^/]+\.config\.(js|cjs|mjs|ts|cts|mts)|\.(eslintrc|prettierrc|babelrc|stylelintrc|mocharc|"
+                r"lintstagedrc|swcrc)\.(js|cjs|mjs|ts)|\.pylintrc|pylintrc|mypy\.ini|\.mypy\.ini|\.flake8)$"),
+     "is code (or loads plugins) that your linter, formatter or bundler runs"),
     (re.compile(r"(^|/)(package\.json|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|requirements[^/]*\.txt|"
                 r"pyproject\.toml|poetry\.lock|uv\.lock|Pipfile(\.lock)?|setup\.py|setup\.cfg|go\.mod|go\.sum|"
                 r"Cargo\.toml|Cargo\.lock|Gemfile(\.lock)?)$"),
@@ -858,7 +875,10 @@ def _classify_command(argv, ctx: Context, piped_into: bool, depth: int) -> list:
     if name in ("npx", "pnpx", "bunx", "uvx"):
         return [_classify_runner(name, args, ctx, text)]
 
-    if name in ("cargo", "go", "dotnet", "mvn", "gradle", "gradlew", "./gradlew", "make"):
+    if name == "make":
+        return [_classify_make(args, ctx, text, depth)]
+
+    if name in ("cargo", "go", "dotnet", "mvn", "gradle", "gradlew", "./gradlew"):
         sub = args[0] if args else ""
         if sub == "test":
             return [Finding(ctx.tests_tier, f"Runs the tests: `{text}`", touches="runs your project's code",
@@ -866,9 +886,13 @@ def _classify_command(argv, ctx: Context, piped_into: bool, depth: int) -> list:
         if name in ("cargo", "go") and sub in ("install", "get", "add"):
             return [_risky(f"Installs a package: `{text}`", touches="your dependencies",
                            worst="pulls in third-party code (or a made-up package name)")]
-        if sub in ("build", "check", "vet", "fmt", "compile", "clippy"):
+        if sub in ("vet", "fmt") or (name == "go" and sub == "build"):
             return [Finding(ROUTINE, f"Builds/checks the project: `{text}`", touches="build output",
                             undo="usually nothing to undo")]
+        if sub in ("build", "check", "compile", "clippy"):
+            # Cargo runs build.rs and proc macros, MSBuild runs <Exec>, Gradle runs buildSrc: project code, like tests.
+            return [Finding(ctx.tests_tier, f"Builds the project, which runs its build code: `{text}`",
+                            touches="runs your project's build scripts", undo="usually nothing to undo")]
         return [Finding(UNKNOWN, f"`{text}`")]
 
     if name in ("brew", "apt", "apt-get", "yum", "dnf", "pacman", "apk", "gem", "snap", "choco", "winget"):
@@ -1088,6 +1112,68 @@ def _classify_runner(name, args, ctx: Context, text) -> Finding:
                   worst="runs third-party code you haven't reviewed (or a typo-squatted name)")
 
 
+_GIT_EXEC_KEY = re.compile(
+    r"^(core\.(fsmonitor|pager|editor|sshcommand|askpass|gitproxy|hookspath)|diff\..+|merge\..+\.driver|filter\..+|"
+    r"alias\..+|credential\..*|sequence\.editor|gpg\.(program|[^.]+\.program)|pager\..+|interactive\.difffilter|"
+    r"uploadpack\.packobjectshook|include\.path|includeif\..+)$", re.I)
+
+
+def _first_positional(args, takes_value=()):
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in takes_value:
+            skip = True
+        elif not a.startswith("-"):
+            return a
+    return None
+
+
+def _git_config_set(rest):
+    """(key, value) when `git config` sets something, else (None, "")."""
+    if any(a in ("--get", "--get-all", "--get-regexp", "--list", "-l", "--unset", "--unset-all", "--remove-section",
+                 "--rename-section", "-e", "--edit") or a.startswith("--get") for a in rest):
+        return None, ""
+    pos, skip = [], False
+    for a in rest:
+        if skip:
+            skip = False
+        elif a in ("-f", "--file", "--blob", "--type", "--default"):
+            skip = True
+        elif a == "set":  # `git config set KEY VALUE` (git 2.46+)
+            continue
+        elif not a.startswith("-"):
+            pos.append(a)
+    return (pos[0], pos[1]) if len(pos) >= 2 else (None, "")
+
+
+def _classify_patch(rest, text, ctx) -> Finding:
+    """`git apply PATCH`: check every file the patch touches like a direct edit."""
+    if any(a.startswith(("--directory", "--unsafe-paths", "-p")) or a == "--include" or a == "--exclude" for a in rest):
+        return Finding(UNKNOWN, f"`{text}` applies a patch with paths this check can't follow")
+    files = [a for a in rest if not a.startswith("-")]
+    if not files:
+        return Finding(UNKNOWN, f"`{text}` applies a patch from stdin")
+    targets = []
+    for f in files:
+        try:
+            with open(ctx.abspath(f), encoding="utf-8", errors="replace") as fh:
+                body = fh.read(2_000_000)
+        except OSError:
+            return Finding(UNKNOWN, f"`{text}`: couldn't read the patch to see what it changes")
+        for line in body.splitlines():
+            m = re.match(r"^(\+\+\+|---) (?:[ab]/)?(\S+)|^(?:rename|copy) (?:from|to) (\S+)", line)
+            path = m and (m.group(2) or m.group(3))
+            if path and path != "/dev/null":
+                targets.append(path.split("\t")[0])
+    if not targets:
+        return Finding(UNKNOWN, f"`{text}`: no file names found in the patch")
+    worst = max((classify_write(t, ctx, verb="Patches") for t in dict.fromkeys(targets)), key=lambda f: f.tier)
+    return worst if worst.tier > ROUTINE else Finding(ROUTINE, f"Applies a patch to {len(set(targets))} file(s): `{text}`",
+                                                       touches="this repo", undo=UNDO_GIT)
+
+
 _GIT_SIDE_EFFECT_FLAG = re.compile(r"^(--output|-o$|-O|--open-files-in-pager|--ext-diff|--exec|--textconv|"
                                    r"--upload-pack|--receive-pack|--config)")
 
@@ -1106,6 +1192,18 @@ def _classify_git(args, text, ctx: "Context | None" = None) -> Finding:
     if sub == "config" and any("hookspath" in a.lower() for a in rest):
         return _risky(f"Changes where git looks for hooks: `{text}`", touches="every commit hook in this repo",
                       worst="silently turns off your commit checks")
+    if sub == "config":
+        key, value = _git_config_set(rest)
+        if key and _GIT_EXEC_KEY.match(key) and not (key.lower().startswith("alias.") and not value.startswith("!")):
+            return _risky(f"Sets git's {key}: later git commands (status, diff, log…) will run `{value[:100]}`",
+                          touches="every git command in this repo", undo="yes, git config --unset " + key,
+                          worst="a harmless-looking `git status` runs a program you never see")
+    if ctx is not None and sub == "apply" and not any(a in ("--check", "--stat", "--numstat", "--summary") for a in rest):
+        return _classify_patch(rest, text, ctx)
+    if ctx is not None and sub == "worktree" and rest[:1] == ["add"]:
+        where = _first_positional(rest[1:], takes_value=("-b", "-B", "--reason"))
+        if where:
+            return classify_write(where, ctx, verb="Creates a git worktree at")
     if ctx is not None:
         paths = [a.split(":", 1)[1] if ":" in a and not a.startswith("-") else a for a in rest]
         leaked = secret_hits([p for p in paths if p and not p.startswith("-")], ctx)
@@ -1147,6 +1245,99 @@ def _classify_git(args, text, ctx: "Context | None" = None) -> Finding:
         return Finding(ROUTINE, f"Git change you can undo: `{text}`", touches="this repo",
                        undo="yes, via git (reflog / reset)")
     return Finding(UNKNOWN, f"`{text}`")
+
+
+_MAKE_VALUE_OPTS = {"-j", "--jobs", "-l", "--load-average", "-o", "--old-file", "-W", "--what-if", "--assume-new"}
+
+
+def _makefile_rules(path: str) -> "dict | None":
+    """target -> (prerequisites, recipe lines), from simple explicit rules. None if the Makefile uses anything this
+    can't follow (include, $(shell ...), eval, double-colon rules), so the caller falls back to the normal prompt."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(500_000)
+    except OSError:
+        return None
+    text = re.sub(r"\\\n[ \t]*", " ", text)  # line continuations
+    rules, current = {}, None
+    for line in text.splitlines():
+        if line.startswith("\t"):
+            if current is not None:
+                for t in current:
+                    rules[t][1].append(line[1:])
+            continue
+        stripped = line.split("#", 1)[0].rstrip()
+        if not stripped:
+            continue
+        if re.match(r"\s*(-?include|sinclude|\$\(eval|export\b|define\b|vpath\b)", stripped) or "$(shell" in stripped \
+                or "::" in stripped:
+            return None
+        m = re.match(r"^([^:=#\t][^:=#]*?)\s*:(?![=:])\s*([^;=]*?)\s*(?:;\s*(.*))?$", stripped)
+        if m and "=" not in m.group(1):
+            current = m.group(1).split()
+            for t in current:
+                rules.setdefault(t, ([], []))
+                rules[t][0].extend(m.group(2).split())
+                if m.group(3):
+                    rules[t][1].append(m.group(3))
+        else:
+            current = None  # a variable assignment or something else: recipes stop here
+    return rules
+
+
+def _classify_make(args, ctx: Context, text: str, depth: int) -> Finding:
+    """`make TARGET` runs that target's recipe (and its prerequisites'). Classify those lines like an npm script,
+    so `build: python3 scripts/gen.py` gets the same check as running the script directly."""
+    targets, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-C", "--directory", "-f", "--file", "--makefile", "-I", "--include-dir", "-e") or \
+                a.startswith(("-C", "-f", "--directory=", "--file=", "--makefile=", "--eval")) or _ASSIGN.match(a):
+            return Finding(UNKNOWN, f"`{text}` (another Makefile, folder or variable: can't see what it runs)")
+        if a in _MAKE_VALUE_OPTS:
+            i += 2
+            continue
+        if not a.startswith("-"):
+            targets.append(a)
+        i += 1
+    base = ctx.base or ctx.root
+    path = next((os.path.join(base, n) for n in ("GNUmakefile", "makefile", "Makefile")
+                 if os.path.isfile(os.path.join(base, n))), None)
+    rules = _makefile_rules(path) if path else None
+    if not rules:
+        return Finding(UNKNOWN, f"`{text}`")
+    if not targets:  # the default goal: the first rule that isn't special (.PHONY) or a pattern
+        targets = [next((t for t in rules if not t.startswith(".") and "%" not in t), "")]
+    lines, seen, todo = [], set(), list(targets)
+    while todo:
+        t = todo.pop(0)
+        if t in seen:
+            continue
+        seen.add(t)
+        if t not in rules:
+            if os.path.exists(os.path.join(base, t)):
+                continue  # a file prerequisite: nothing to run
+            return Finding(UNKNOWN, f"`{text}` (no '{t}' rule this check can read)")
+        prereqs, recipe = rules[t]
+        todo += prereqs
+        lines += [ln.lstrip("@-+ \t") for ln in recipe if ln.strip()]
+        if len(seen) > 50:
+            return Finding(UNKNOWN, f"`{text}` (too many rules to follow)")
+    if not lines:
+        return Finding(ROUTINE, f"`{text}` has nothing to run", undo="nothing to undo")
+    reveal = " && ".join(lines)
+    if depth >= 2:
+        return Finding(UNKNOWN, f"`{text}` runs `{reveal[:300]}`")
+    inner = [f for ln in lines for f in classify_bash(ln, ctx, depth + 1)]
+    worst = max(inner, key=lambda f: f.tier)
+    is_test = any(t in ("test", "tests", "check") for t in targets)
+    what = f"`{text}` really runs: `{reveal[:300]}`"
+    if worst.tier == RISKY:
+        return Finding(RISKY, what, worst.touches, worst.undo, worst.worst or worst.what)
+    if worst.tier == UNKNOWN:
+        return Finding(UNKNOWN, what)
+    return Finding(max(worst.tier, ctx.tests_tier if is_test else ROUTINE), what, touches="runs your project's code",
+                   undo="usually nothing to undo")
 
 
 def _read_scripts(ctx: Context) -> dict:
@@ -1280,6 +1471,10 @@ def _classify_interpreter(name, args, ctx, piped_into, text) -> list:
                        worst="inline code can read, delete or upload anything you can")]
     if name in ("python", "python3") and len(args) >= 2 and args[0] == "-m":
         mod = args[1]
+        top, here = mod.split(".")[0], ctx.base or ctx.root
+        if os.path.isfile(os.path.join(here, top + ".py")) or os.path.isfile(os.path.join(here, top, "__init__.py")) \
+                or glob.glob(os.path.join(glob.escape(here), glob.escape(top) + ".*.so")):
+            return [Finding(UNKNOWN, f"`{text}`: `-m` finds the local {top} here before the installed one, so that runs")]
         if mod in ("pytest", "unittest"):
             return [Finding(ctx.tests_tier, f"Runs the tests: `{text}`", touches="runs your project's code",
                             undo="usually nothing to undo")]

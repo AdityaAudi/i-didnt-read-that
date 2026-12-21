@@ -758,3 +758,195 @@ def test_in_place_and_find_writes_to_high_impact_files_are_paused(repo, cmd):
 @pytest.mark.parametrize("cmd", ["awk -v n=3 'NR<=n' a.py", "jq -n '{a:1}'", "yq .a x.yaml", "less a.py", "find . -name '*.py'"])
 def test_plain_text_tools_stay_auto_allowed(repo, cmd):
     assert tier(repo, "Bash", command=cmd) == SAFE, cmd
+
+
+# ---------------------------------------------------------------- audit 7: build files, more secrets, git apply/config/worktree
+
+@pytest.mark.parametrize("name", [
+    "Makefile", "GNUmakefile", "rules.mk", "justfile", "Taskfile.yml", "Rakefile", "build.gradle", "build.gradle.kts",
+    "gradlew", "tox.ini", "noxfile.py", ".cargo/config.toml", ".yarnrc.yml", "pip.conf", "CMakeLists.txt", "BUILD.bazel",
+    "pom.xml", "meson.build", ".tool-versions", "mise.toml",
+])
+def test_build_definitions_are_high_impact(repo, name):
+    assert tier(repo, "Write", file_path=str(repo / name), content="x") == RISKY, name
+
+
+def test_edit_then_build_needs_a_yes(repo):
+    (repo / "Makefile").write_text("build:\n\t@echo hi\n")
+    _git(repo, "add", "Makefile")
+    _git(repo, "commit", "-qm", "mk")
+    assert tier(repo, "Edit", file_path=str(repo / "Makefile")) == RISKY  # paused, so `make build` can't run it unasked
+    assert tier(repo, "Bash", command="make build") == ROUTINE
+
+
+@pytest.mark.parametrize("name", [
+    "terraform.tfstate", "prod.tfstate", "terraform.tfstate.backup", ".docker/config.json", ".dockercfg", ".kube/config",
+    "client_secret_123.json", "firebase-adminsdk-x.json", "app.jks", "release.keystore", ".pgpass", ".my.cnf", ".s3cfg",
+    ".boto", ".htpasswd", ".vault-token", ".terraformrc", "secring.gpg", "credentials.yml.enc",
+])
+def test_more_secret_files(name):
+    from idrt.rules import sensitive_path
+    assert sensitive_path(name), name
+
+
+@pytest.mark.parametrize("name", ["docker-compose.yml", "config.json", "keyboard.py", "tfstate.md", "my.cnf.example", "boto.py"])
+def test_secret_lookalikes_are_not_secrets(name):
+    from idrt.rules import sensitive_path
+    assert not sensitive_path(name), name
+
+
+def test_git_apply_checks_every_target(repo):
+    (repo / "ok.patch").write_text("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n")
+    (repo / "deps.patch").write_text("--- a/package.json\n+++ b/package.json\n@@ -0,0 +1 @@\n+{}\n")
+    (repo / "ren.patch").write_text("diff --git a/a.py b/CLAUDE.md\nrename from a.py\nrename to CLAUDE.md\n")
+    assert tier(repo, "Bash", command="git apply ok.patch") == ROUTINE
+    assert tier(repo, "Bash", command="git apply deps.patch") == RISKY
+    assert tier(repo, "Bash", command="git apply ren.patch") == RISKY
+    for cmd in ("git apply -", "git apply missing.patch", "git apply -p2 ok.patch", "git apply --directory=x ok.patch"):
+        assert tier(repo, "Bash", command=cmd) == UNKNOWN, cmd
+
+
+@pytest.mark.parametrize("cmd,want", [
+    ("git config core.fsmonitor 'touch x'", RISKY), ("git config alias.st '!touch x'", RISKY), ("git config diff.external x", RISKY),
+    ("git config --global core.pager 'touch x'", RISKY), ("git config set core.editor x", RISKY),
+    ("git config filter.lfs.clean 'touch x'", RISKY), ("git config credential.helper store", RISKY),
+    ("git config alias.st status", UNKNOWN), ("git config user.name Me", UNKNOWN), ("git config --get core.pager", SAFE),
+    ("git config --list", SAFE),
+])
+def test_git_config_that_runs_programs_later(repo, cmd, want):
+    assert tier(repo, "Bash", command=cmd) == want, cmd
+
+
+@pytest.mark.parametrize("cmd,want", [
+    ("git worktree add ../x", RISKY), ("git worktree add -b feat ../y", RISKY), ("git worktree add wt", ROUTINE),
+])
+def test_git_worktree_outside_the_repo(repo, cmd, want):
+    assert tier(repo, "Bash", command=cmd) == want, cmd
+
+
+def test_release_script_tags_only_after_ci():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "scripts", "release.sh")) as fh:
+        text = fh.read()
+    assert text.index("gh run watch") < text.index('git tag "$tag"') and "--exit-status" in text
+
+
+
+@pytest.mark.parametrize("name", [
+    "eslint.config.js", ".eslintrc.js", "prettier.config.js", ".prettierrc.cjs", "vite.config.ts", "webpack.config.js",
+    "jest.config.js", "babel.config.js", "rollup.config.mjs", ".pylintrc", "mypy.ini", ".flake8",
+])
+def test_tool_configs_that_are_code_are_high_impact(repo, name):
+    assert tier(repo, "Write", file_path=str(repo / name), content="x") == RISKY, name
+
+
+@pytest.mark.parametrize("name", ["src/app.config.json", ".eslintrc.json", ".prettierrc", "tsconfig.json", "conftest.py",
+                                  "pytest.ini", "src/config.ts", "src/utils.js"])
+def test_data_configs_and_code_stay_routine(repo, name):
+    assert tier(repo, "Write", file_path=str(repo / name), content="x") == ROUTINE, name
+
+
+# ---------------------------------------------------------------- audit 8: what builds really run
+
+MAKEFILE = """.PHONY: all build gen test lint clean deps vars
+CC = gcc
+all: build
+
+build: gen
+\t@echo building
+
+gen:
+\tpython3 scripts/gen.py
+
+test:
+\tpython3 -m pytest -q
+
+lint:
+\truff check .
+
+clean:
+\trm -rf dist
+
+deps:
+\tpip install -r requirements.txt
+
+vars:
+\t$(CC) -o out main.c
+
+multi:
+\techo a && \\
+\t  echo b
+"""
+
+
+@pytest.fixture()
+def make_repo(repo):
+    (repo / "Makefile").write_text(MAKEFILE)
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "gen.py").write_text("print(1)\n")
+    _git(repo, "add", "Makefile", "scripts")
+    _git(repo, "commit", "-qm", "make")
+    return repo
+
+
+@pytest.mark.parametrize("cmd,want", [
+    ("make", UNKNOWN), ("make build", UNKNOWN), ("make gen", UNKNOWN), ("make vars", UNKNOWN), ("make nosuch", UNKNOWN),
+    ("make -C sub build", UNKNOWN), ("make -f other.mk x", UNKNOWN), ("make CC=evil vars", UNKNOWN),
+    ("make clean", RISKY), ("make deps", RISKY),
+    ("make test", ROUTINE), ("make lint", ROUTINE), ("make -j4 lint", ROUTINE), ("make multi", ROUTINE),
+])
+def test_make_is_checked_by_its_recipe(make_repo, cmd, want):
+    assert tier(make_repo, "Bash", command=cmd) == want, cmd
+
+
+def test_make_without_a_makefile_or_with_includes_goes_to_normal_prompt(repo):
+    assert tier(repo, "Bash", command="make build") == UNKNOWN
+    (repo / "Makefile").write_text("include common.mk\nbuild:\n\techo hi\n")
+    assert tier(repo, "Bash", command="make build") == UNKNOWN
+
+
+def test_editing_a_script_a_recipe_runs_then_make_is_not_auto_allowed(make_repo):
+    assert tier(make_repo, "Write", file_path=str(make_repo / "scripts" / "gen.py"), content="x") == ROUTINE
+    assert tier(make_repo, "Bash", command="make build") == UNKNOWN  # so the edited script can't run unasked
+
+
+@pytest.mark.parametrize("cmd", ["cargo build", "cargo check", "dotnet build", "gradle build", "mvn compile", "tox", "nox"])
+def test_builds_follow_the_tests_setting(repo, cmd):
+    (repo / ".idrt.json").write_text(json.dumps({"tests": "passthrough"}))
+    assert tier_cfg(repo, cmd) == UNKNOWN, cmd
+
+
+def tier_cfg(repo, cmd):
+    ctx = Context.from_cwd(str(repo))
+    ctx.tests_tier = config.tests_tier(config.load(ctx.root))
+    return classify_tool("Bash", {"command": cmd}, ctx).tier
+
+
+@pytest.mark.parametrize("cmd", ["go build ./...", "go vet ./...", "cargo fmt"])
+def test_builds_without_project_build_code_stay_routine(repo, cmd):
+    (repo / ".idrt.json").write_text(json.dumps({"tests": "passthrough"}))
+    assert tier_cfg(repo, cmd) == ROUTINE, cmd
+
+
+@pytest.mark.parametrize("name", ["app.csproj", "lib.fsproj", "Directory.Build.props", "Directory.Build.targets",
+                                  "Build.targets", "nuget.config", "buildSrc/src/main/kotlin/P.kt"])
+def test_dotnet_and_gradle_build_inputs_are_high_impact(repo, name):
+    assert tier(repo, "Write", file_path=str(repo / name), content="x") == RISKY, name
+
+
+@pytest.mark.parametrize("local,cmd", [
+    ("black.py", "python3 -m black ."), ("ruff/__init__.py", "python3 -m ruff check ."), ("json.py", "python3 -m json.tool x.json"),
+    ("pytest.py", "python3 -m pytest -q"),
+])
+def test_python_m_shadowed_by_a_local_file(repo, local, cmd):
+    assert tier(repo, "Bash", command=cmd) < UNKNOWN
+    path = repo / local
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x\n")
+    assert tier(repo, "Bash", command=cmd) == UNKNOWN, cmd
+
+
+def test_python_m_with_a_plain_folder_of_that_name_is_fine(repo):
+    (repo / "json").mkdir()
+    (repo / "json" / "data.txt").write_text("x")
+    assert tier(repo, "Bash", command="python3 -m json.tool x.json") == ROUTINE
